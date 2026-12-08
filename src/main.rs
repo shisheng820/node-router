@@ -170,7 +170,7 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
                 )));
             }
         };
-        if meta.is_dir() {
+        if is_directory_entry(&meta) {
             return Err(io::Error::other(format!(
                 "refusing to replace directory {}",
                 target.display()
