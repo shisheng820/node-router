@@ -1,179 +1,558 @@
-use node_semver::{Range, Version};
-use serde_json::Value;
+use crate::{
+    install,
+    semver::{Range, Version},
+};
+use serde::Deserialize;
 use std::{
+    collections::HashMap,
     env, fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    process,
 };
 
-enum Request {
-    Range(Range),
-    Lts(String),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LtsTarget {
+    Any,
+    Name(String),
+    Offset(usize),
 }
 
-fn request(input: &str) -> io::Result<Request> {
-    if let Some(line) = input.strip_prefix("lts/") {
-        if line == "*" || (!line.is_empty() && line.bytes().all(|c| c.is_ascii_alphabetic())) {
-            return Ok(Request::Lts(line.to_ascii_lowercase()));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Range(Range),
+    Lts(LtsTarget),
+    Latest,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSdk {
+    pub version: Version,
+    pub dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LtsField {
+    Name(String),
+    Bool(#[allow(dead_code)] bool),
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseEntry {
+    pub version: String,
+    lts: LtsField,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+impl ReleaseEntry {
+    pub fn parsed_version(&self) -> Option<Version> {
+        Version::parse(&self.version).ok()
+    }
+
+    pub fn lts_name(&self) -> Option<&str> {
+        match &self.lts {
+            LtsField::Name(name) if !name.is_empty() => Some(name.as_str()),
+            _ => None,
         }
     }
-    if input.is_empty() {
+
+    pub fn has_file(&self, key: &str) -> bool {
+        self.files.iter().any(|f| f == key)
+    }
+}
+
+pub fn parse_request(input: &str) -> io::Result<Request> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         return Err(io::Error::other("empty Node version request"));
     }
-    let range = Range::parse(input).map_err(io::Error::other)?;
+    if trimmed.eq_ignore_ascii_case("node") || trimmed.eq_ignore_ascii_case("latest") {
+        return Ok(Request::Latest);
+    }
+    if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("lts/") {
+        let rest = &trimmed[4..];
+        if rest == "*" {
+            return Ok(Request::Lts(LtsTarget::Any));
+        }
+        if let Some(offset_str) = rest.strip_prefix('-')
+            && !offset_str.is_empty()
+            && offset_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(offset) = offset_str.parse::<usize>()
+            && offset > 0
+        {
+            return Ok(Request::Lts(LtsTarget::Offset(offset)));
+        }
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Ok(Request::Lts(LtsTarget::Name(rest.to_ascii_lowercase())));
+        }
+        return Err(io::Error::other(format!(
+            "invalid LTS specifier {trimmed:?}"
+        )));
+    }
+    let range = Range::parse(trimmed).map_err(io::Error::other)?;
     Ok(Request::Range(range))
 }
 
-fn matches(request: &Request, version: &Version, release: Option<&Value>) -> bool {
-    match request {
-        Request::Range(range) => range.satisfies(version),
-        Request::Lts(line) => release
-            .and_then(|entry| entry["lts"].as_str())
-            .is_some_and(|name| line == "*" || name.eq_ignore_ascii_case(line)),
+fn resolve_lts_codename(target: &LtsTarget, releases: &[ReleaseEntry]) -> Option<String> {
+    match target {
+        LtsTarget::Any => None,
+        LtsTarget::Name(name) => Some(name.clone()),
+        LtsTarget::Offset(offset) => {
+            // Collect each distinct LTS codename with its highest release version,
+            // then sort descending so offset=1 is the previous LTS line.
+            let mut highest_by_line: HashMap<String, Version> = HashMap::new();
+            for entry in releases {
+                let Some(line) = entry.lts_name() else {
+                    continue;
+                };
+                let Some(ver) = entry.parsed_version() else {
+                    continue;
+                };
+                let key = line.to_ascii_lowercase();
+                highest_by_line
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if ver > *cur {
+                            *cur = ver.clone();
+                        }
+                    })
+                    .or_insert(ver);
+            }
+            let mut lines: Vec<(String, Version)> = highest_by_line.into_iter().collect();
+            lines.sort_by(|a, b| b.1.cmp(&a.1));
+            lines.get(*offset).map(|(name, _)| name.clone())
+        }
     }
 }
 
-fn index(refresh: bool) -> io::Result<Vec<Value>> {
-    let data = if refresh {
-        let curl = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-            .join("System32")
-            .join("curl.exe");
-        let output = Command::new(curl)
-            .args([
-                "-q",
-                "-fsSL",
-                "--max-time",
-                "30",
-                "https://nodejs.org/dist/index.json",
-            ])
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "Node release index: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
+pub fn matches_release(
+    request: &Request,
+    version: &Version,
+    release: Option<&ReleaseEntry>,
+    resolved_offset_name: Option<&str>,
+) -> bool {
+    match request {
+        Request::Latest => !version.is_prerelease(),
+        Request::Range(range) => range.satisfies(version),
+        Request::Lts(target) => {
+            let Some(lts_name) = release.and_then(ReleaseEntry::lts_name) else {
+                return false;
+            };
+            match target {
+                LtsTarget::Any => true,
+                LtsTarget::Name(expected) => lts_name.eq_ignore_ascii_case(expected),
+                LtsTarget::Offset(_) => {
+                    resolved_offset_name.is_some_and(|name| lts_name.eq_ignore_ascii_case(name))
+                }
+            }
         }
-        output.stdout
+    }
+}
+
+pub fn decode_version_file(bytes: &[u8], path: &Path) -> io::Result<String> {
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16(rest, true, path)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16(rest, false, path)?
     } else {
-        let exe = env::current_exe()?;
-        fs::read(exe.with_file_name("node-releases.json")).map_err(|err| {
-            io::Error::other(format!(
-                "LTS selection requires node-releases.json beside the router: {err}"
-            ))
+        let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8(rest.to_vec()).map_err(|err| {
+            io::Error::other(format!("invalid UTF-8 in {}: {err}", path.display()))
         })?
     };
-    serde_json::from_slice(&data).map_err(io::Error::other)
+
+    for line in text.lines() {
+        let content = line.split('#').next().unwrap_or("").trim();
+        if !content.is_empty() {
+            return Ok(content.to_owned());
+        }
+    }
+    Err(io::Error::other(format!(
+        "no Node version specified in {}",
+        path.display()
+    )))
 }
 
-fn sdk(root: &Path, version: &Version) -> PathBuf {
-    root.join(format!("v-{version}"))
-        .join(format!("nodejs-{version}"))
+fn decode_utf16(bytes: &[u8], little_endian: bool, path: &Path) -> io::Result<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(io::Error::other(format!(
+            "invalid UTF-16 byte length in {}",
+            path.display()
+        )));
+    }
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|&chunk| {
+            if little_endian {
+                u16::from_le_bytes(chunk)
+            } else {
+                u16::from_be_bytes(chunk)
+            }
+        })
+        .collect();
+    String::from_utf16(&units)
+        .map_err(|err| io::Error::other(format!("invalid UTF-16 in {}: {err}", path.display())))
 }
 
-pub fn resolve(cache: &Path, input: &str) -> io::Result<PathBuf> {
-    let request = request(input)?;
-    let root = cache.join("nodejs");
-    let auto = env::var("NODE_ROUTE_AUTO_INSTALL").as_deref() == Ok("1");
+pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
+    let versions_dir = root.join("versions");
+    let entries = match fs::read_dir(&versions_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(io::Error::other(format!(
+                "failed to read {}: {err}",
+                versions_dir.display()
+            )));
+        }
+    };
+    let mut versions = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(ver_str) = name.strip_prefix('v') else {
+            continue;
+        };
+        let Ok(version) = Version::parse(ver_str) else {
+            continue;
+        };
+        if install::sdk_dir(root, &version).join("node.exe").is_file() {
+            versions.push(version);
+        }
+    }
+    versions.sort();
+    Ok(versions)
+}
+
+fn cached_index_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![root.join("node-releases.json")];
+    if let Ok(exe) = env::current_exe() {
+        let beside = exe.with_file_name("node-releases.json");
+        if beside != paths[0] {
+            paths.push(beside);
+        }
+    }
+    paths
+}
+
+pub fn load_cached_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
+    let paths = cached_index_paths(root);
+    let mut last_err = None;
+    for path in &paths {
+        match fs::read(path) {
+            Ok(data) => {
+                return serde_json::from_slice(&data).map_err(|err| {
+                    io::Error::other(format!("invalid JSON in {}: {err}", path.display()))
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "failed to read {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let detail = last_err
+        .map(|e| format!(": {e}"))
+        .unwrap_or_else(String::new);
+    Err(io::Error::other(format!(
+        "LTS selection requires node-releases.json; run `node-router refresh`{detail}"
+    )))
+}
+
+pub fn fetch_and_cache_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
+    let mirror = install::mirror_url()?;
+    let url = format!("{mirror}/index.json");
+    let data = install::fetch_bytes(&url, 30)?;
+    let releases: Vec<ReleaseEntry> = serde_json::from_slice(&data)
+        .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
+
+    // Best-effort atomic cache update in root\node-releases.json
+    if fs::create_dir_all(root).is_ok() {
+        let tmp = root.join(format!(".node-releases.{}.tmp", process::id()));
+        let target = root.join("node-releases.json");
+        if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    Ok(releases)
+}
+
+fn find_matching_installed(
+    installed: &[Version],
+    request: &Request,
+    releases: &[ReleaseEntry],
+) -> Option<Version> {
+    let offset_name = match request {
+        Request::Lts(target @ LtsTarget::Offset(_)) => resolve_lts_codename(target, releases),
+        _ => None,
+    };
+    let release_map: HashMap<Version, &ReleaseEntry> = if matches!(request, Request::Lts(_)) {
+        releases
+            .iter()
+            .filter_map(|entry| entry.parsed_version().map(|v| (v, entry)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    installed
+        .iter()
+        .filter(|version| {
+            let entry = release_map.get(version).copied();
+            matches_release(request, version, entry, offset_name.as_deref())
+        })
+        .max()
+        .cloned()
+}
+
+fn find_matching_remote(request: &Request, releases: &[ReleaseEntry]) -> Option<Version> {
+    let target = install::target_zip_key();
+    let offset_name = match request {
+        Request::Lts(t @ LtsTarget::Offset(_)) => resolve_lts_codename(t, releases),
+        _ => None,
+    };
+    releases
+        .iter()
+        .filter_map(|entry| {
+            if !entry.has_file(target) {
+                return None;
+            }
+            let version = entry.parsed_version()?;
+            matches_release(request, &version, Some(entry), offset_name.as_deref())
+                .then_some(version)
+        })
+        .max()
+}
+
+pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<ResolvedSdk>> {
+    let request = parse_request(input)?;
     let releases = if matches!(request, Request::Lts(_)) {
-        match index(false) {
+        load_cached_releases(root)?
+    } else {
+        Vec::new()
+    };
+    let installed = list_installed(root)?;
+    Ok(
+        find_matching_installed(&installed, &request, &releases).map(|version| ResolvedSdk {
+            dir: install::sdk_dir(root, &version),
+            version,
+        }),
+    )
+}
+
+pub fn resolve_remote(root: &Path, input: &str) -> io::Result<Version> {
+    let request = parse_request(input)?;
+    let releases = fetch_and_cache_releases(root)?;
+    find_matching_remote(&request, &releases).ok_or_else(|| {
+        io::Error::other(format!(
+            "no downloadable Windows ({}) Node.js release matches {input:?}",
+            install::WIN_ARCH
+        ))
+    })
+}
+
+pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<ResolvedSdk> {
+    let request = parse_request(input).map_err(|err| {
+        io::Error::other(format!("invalid Node version from {source_label}: {err}"))
+    })?;
+    let auto = env::var("NODE_ROUTE_AUTO_INSTALL").is_ok_and(|v| v.trim() == "1");
+
+    let mut fetched_online: Option<Vec<ReleaseEntry>> = None;
+    let releases = if matches!(request, Request::Lts(_)) {
+        match load_cached_releases(root) {
             Ok(releases) => releases,
-            Err(_) if auto => index(true)?,
+            Err(_) if auto => {
+                let fresh = fetch_and_cache_releases(root)?;
+                fetched_online = Some(fresh);
+                Vec::new()
+            }
             Err(err) => return Err(err),
         }
     } else {
         Vec::new()
     };
-    let installed = fs::read_dir(&root)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter_map(|entry| Version::parse(entry.file_name().to_str()?.strip_prefix("v-")?).ok())
-        .filter(|version| {
-            let tag = format!("v{version}");
-            matches(
-                &request,
-                version,
-                releases.iter().find(|entry| entry["version"] == tag),
-            ) && sdk(&root, version).join("node.exe").is_file()
-        })
-        .max();
-    if let Some(version) = installed {
-        return Ok(sdk(&root, &version));
+
+    let active_releases: &[ReleaseEntry] = fetched_online.as_deref().unwrap_or(&releases);
+    let installed = list_installed(root)?;
+    if let Some(version) = find_matching_installed(&installed, &request, active_releases) {
+        return Ok(ResolvedSdk {
+            dir: install::sdk_dir(root, &version),
+            version,
+        });
     }
+
     if !auto {
+        let trimmed = input.trim();
         return Err(io::Error::other(format!(
-            "no installed Node matches {input:?}; install it with vfox or set NODE_ROUTE_AUTO_INSTALL=1"
+            "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
         )));
     }
-    let target = if cfg!(target_arch = "aarch64") {
-        "win-arm64-zip"
-    } else {
-        "win-x64-zip"
+
+    let remote_releases = match fetched_online {
+        Some(r) => r,
+        None => fetch_and_cache_releases(root)?,
     };
-    let selected = index(true)?
-        .iter()
-        .filter_map(|entry| {
-            let version = Version::parse(entry["version"].as_str()?.strip_prefix("v")?).ok()?;
-            let available = entry["files"].as_array()?.iter().any(|file| file == target);
-            (available && matches(&request, &version, Some(entry))).then_some(version)
-        })
-        .max()
-        .ok_or_else(|| io::Error::other(format!("no downloadable Node matches {input:?}")))?;
-    let vfox = PathBuf::from(env::var_os("NODE_ROUTE_VFOX").unwrap_or_default());
-    if !vfox.is_absolute() {
-        return Err(io::Error::other(
-            "set NODE_ROUTE_VFOX to the absolute vfox.exe path for auto-install",
-        ));
-    }
-    fs::create_dir_all(&root)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(format!(".node-router-{selected}.lock")))?;
-    lock.lock()?;
-    let sdk = sdk(&root, &selected);
-    if !sdk.join("node.exe").is_file() {
-        let status = Command::new(vfox)
-            .args(["install", "--yes", &format!("nodejs@{selected}")])
-            .current_dir(cache)
-            .stdout(std::process::Stdio::inherit())
-            .status()?;
-        if !status.success() || !sdk.join("node.exe").is_file() {
-            return Err(io::Error::other(format!(
-                "vfox did not install Node {selected} in {}",
-                cache.display()
-            )));
-        }
-    }
-    Ok(sdk)
+    let selected = find_matching_remote(&request, &remote_releases).ok_or_else(|| {
+        io::Error::other(format!(
+            "no downloadable Windows ({}) Node.js release matches {input:?} (from {source_label})",
+            install::WIN_ARCH
+        ))
+    })?;
+    let dir = install::install_version(root, &selected)?;
+    Ok(ResolvedSdk {
+        version: selected,
+        dir,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_releases() -> Vec<ReleaseEntry> {
+        serde_json::from_str(
+            r#"[
+                {"version":"v24.2.0","lts":false,"files":["win-x64-zip","win-arm64-zip","win-x86-zip"]},
+                {"version":"v22.22.2","lts":"Jod","files":["win-x64-zip","win-arm64-zip","win-x86-zip"]},
+                {"version":"v22.22.1","lts":"Jod","files":["win-x64-zip","win-arm64-zip","win-x86-zip"]},
+                {"version":"v20.19.0","lts":"Iron","files":["win-x64-zip","win-arm64-zip","win-x86-zip"]},
+                {"version":"v18.20.8","lts":"Hydrogen","files":["win-x64-zip","win-arm64-zip","win-x86-zip"]}
+            ]"#,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn npm_ranges_and_lts() {
-        let version = Version::parse("22.22.2").unwrap();
-        for spec in [
-            "22",
-            "22.22",
-            ">=22 <23",
-            "20.x || 22.x",
-            "22.20.0 - 22.23.0",
-        ] {
-            assert!(matches(&request(spec).unwrap(), &version, None), "{spec}");
+    fn parses_lts_case_insensitively_and_aliases() {
+        assert_eq!(
+            parse_request("lts/*").unwrap(),
+            Request::Lts(LtsTarget::Any)
+        );
+        assert_eq!(
+            parse_request("  LTS/*  ").unwrap(),
+            Request::Lts(LtsTarget::Any)
+        );
+        assert_eq!(
+            parse_request("LTS/Jod ").unwrap(),
+            Request::Lts(LtsTarget::Name("jod".into()))
+        );
+        assert_eq!(
+            parse_request("lts/-1").unwrap(),
+            Request::Lts(LtsTarget::Offset(1))
+        );
+        assert_eq!(parse_request("node").unwrap(), Request::Latest);
+        assert_eq!(parse_request("LATEST").unwrap(), Request::Latest);
+        assert!(parse_request("lts/-0").is_err());
+        assert!(parse_request("lts/").is_err());
+        assert!(parse_request("lts/jod bad").is_err());
+        assert!(parse_request("../bad").is_err());
+        assert!(parse_request("   ").is_err());
+    }
+
+    #[test]
+    fn resolves_lts_wildcards_codenames_and_offsets() {
+        let releases = sample_releases();
+        let installed = vec![
+            Version::parse("18.20.8").unwrap(),
+            Version::parse("20.19.0").unwrap(),
+            Version::parse("22.22.1").unwrap(),
+            Version::parse("22.22.2").unwrap(),
+            Version::parse("24.2.0").unwrap(),
+        ];
+
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request("lts/*").unwrap(), &releases),
+            Some(Version::parse("22.22.2").unwrap())
+        );
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request("LTS/iron").unwrap(), &releases),
+            Some(Version::parse("20.19.0").unwrap())
+        );
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request("lts/-1").unwrap(), &releases),
+            Some(Version::parse("20.19.0").unwrap())
+        );
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request("lts/-2").unwrap(), &releases),
+            Some(Version::parse("18.20.8").unwrap())
+        );
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request("node").unwrap(), &releases),
+            Some(Version::parse("24.2.0").unwrap())
+        );
+        assert_eq!(
+            find_matching_installed(&installed, &parse_request(">=24 <23").unwrap(), &releases),
+            None
+        );
+    }
+
+    #[test]
+    fn decodes_utf8_bom_utf16_and_comments() {
+        let path = Path::new(".nvmrc");
+
+        // UTF-8 with comments & inline comments
+        let utf8 = b"# project node\n\n  lts/jod # active lts\n20\n";
+        assert_eq!(decode_version_file(utf8, path).unwrap(), "lts/jod");
+
+        // UTF-8 with BOM
+        let utf8_bom = b"\xEF\xBB\xBF22.22.2\r\n";
+        assert_eq!(decode_version_file(utf8_bom, path).unwrap(), "22.22.2");
+
+        // PowerShell 5.1 UTF-16LE with BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "22.22.2 # ps5\r\n".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
         }
-        assert!(!matches(&request("22.22.1").unwrap(), &version, None));
-        let lts = serde_json::json!({"lts":"Jod"});
-        assert!(matches(&request("lts/*").unwrap(), &version, Some(&lts)));
-        assert!(matches(&request("lts/jod").unwrap(), &version, Some(&lts)));
-        assert!(!matches(
-            &request("lts/iron").unwrap(),
-            &version,
-            Some(&lts)
-        ));
-        assert!(request("../bad").is_err());
+        assert_eq!(decode_version_file(&utf16le, path).unwrap(), "22.22.2");
+
+        // UTF-16BE with BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for unit in "lts/*\n".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_version_file(&utf16be, path).unwrap(), "lts/*");
+
+        // Comment-only file fails clearly
+        assert!(decode_version_file(b"# only comment\n   \n", path).is_err());
+    }
+
+    #[test]
+    fn lists_installed_and_ignores_temp_or_incomplete_dirs() {
+        let base = env::temp_dir().join(format!("node-router-test-list-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let versions = base.join("versions");
+        fs::create_dir_all(versions.join("v22.22.2")).unwrap();
+        fs::write(versions.join("v22.22.2").join("node.exe"), b"").unwrap();
+        fs::create_dir_all(versions.join("v20.19.0")).unwrap();
+        fs::write(versions.join("v20.19.0").join("node.exe"), b"").unwrap();
+        // Incomplete (no node.exe)
+        fs::create_dir_all(versions.join("v24.0.0")).unwrap();
+        // Temp staging dir
+        fs::create_dir_all(versions.join(".tmp-v24.1.0-123")).unwrap();
+        fs::write(versions.join(".tmp-v24.1.0-123").join("node.exe"), b"").unwrap();
+
+        let list = list_installed(&base).unwrap();
+        assert_eq!(
+            list,
+            vec![
+                Version::parse("20.19.0").unwrap(),
+                Version::parse("22.22.2").unwrap(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

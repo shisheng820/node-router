@@ -1,14 +1,15 @@
 [package]
 name = "node-router"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Windows Node.js command router for vfox-managed SDKs"
+description = "Self-contained Windows Node.js version manager and command router"
 
 [dependencies]
-node-semver = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
 strip = "symbols"
+lto = "thin"

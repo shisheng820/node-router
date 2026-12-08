@@ -1,41 +1,92 @@
 # Node Router
 
-Windows 上的 Node.js 命令转发器。vfox 负责安装和管理 SDK，Node Router 在运行命令时选版。把转发器放到 PATH 前面后，PowerShell 和 CMD 都可以使用，无需在 PowerShell profile 中运行 vfox 激活脚本。
+Windows 上完全自包含的 Node.js 版本管理器与极速命令转发器。不依赖 vfox、nvm、fnm 或 mise，无需在 PowerShell profile 中加载激活脚本，PowerShell、CMD 以及任意通过 `PATH` 调用 Node 的工具都能按目录自动切换版本。
 
-## 构建
+## 特性
 
-在 Windows 上使用 Rust 1.89 或更新版本。
+- **零外部管理器依赖**：自带官方分发下载、纯 Rust SHA-256 校验与同卷原子解压，直接管理多版本 Node.js。
+- **单跳极速转发**：纯同步轻量原生二进制（无异步运行时/重型依赖），通过 NTFS 硬链接提供 `node`、`npm`、`npx`、`corepack`、`pnpm`、`pnpx`、`yarn`、`yarnpkg`、`nodeenv` 入口；并拦截父进程 `Ctrl+C` 信号，保证 REPL 与 dev server 优雅退出。
+- **严格版本解析**：支持完整版本号、npm 风格范围（如 `22`、`^22.20`、`~22.22`、`>=22 <23`、`20.x || 22.x`、`22.20.0 - 22.23.0`）、`lts/*`、`lts/jod`、`lts/-1`、`node`；拒绝非法范围与空交集。
+- **Windows 友好**：`.node-version` / `.nvmrc` 兼容 UTF-8 / UTF-16LE / UTF-16BE BOM（包含 PowerShell 5.1 重定向生成的文件）以及 `#` 注释。
+- **Corepack 原生路由**：优先调用所选 SDK 自带 Corepack，Node 25+ 自动回退 `<root>\corepack\dist` 或 `NODE_ROUTE_COREPACK_DIST`。
 
-~~~powershell
+## 构建与安装
+
+在 Windows 上使用 Rust 1.89 或更新版本：
+
+```powershell
 cargo build --release
-foreach ($name in 'node','npm','npx','corepack','pnpm','pnpx','yarn','yarnpkg','nodeenv') {
-    Copy-Item target\release\node-router.exe "target\release\$name.exe"
-}
-Invoke-WebRequest https://nodejs.org/dist/index.json -OutFile target\release\node-releases.json
-~~~
+.\target\release\node-router.exe setup "$env:LOCALAPPDATA\NodeRouter\bin"
+```
 
-## 试用
+`setup` 会将 `node-router.exe` 复制到目标目录，并在同目录通过 NTFS 硬链接创建 `node.exe`、`npm.exe`、`npx.exe`、`corepack.exe`、`pnpm.exe`、`pnpx.exe`、`yarn.exe`、`yarnpkg.exe` 和 `nodeenv.exe`。
 
-先用 vfox 安装所需的 Node.js 版本。以下变量只对当前 PowerShell 和它启动的子进程生效。把示例中的默认版本换成已安装版本。
+将 `%LOCALAPPDATA%\NodeRouter\bin` 放到用户 `PATH` 的最前面，然后安装并设置默认 Node.js：
 
-~~~powershell
-$env:NODE_ROUTE_ROOT = Join-Path $HOME '.vfox\cache'
-$env:NODE_ROUTE_DEFAULT = '22.22.2'
-$env:Path = "$(Resolve-Path target\release);$env:Path"
+```powershell
+# 可选：中国大陆用户可设置镜像加速
+$env:NODE_ROUTE_MIRROR = 'https://npmmirror.com/mirrors/node'
+
+node-router install lts/*
+node-router list
 node --version
 npm --version
-~~~
+```
 
-转发器依次使用当前窗口的 NODE_ROUTE_VERSION、从工作目录向上找到的第一个版本文件、NODE_ROUTE_DEFAULT。未设置默认值时，使用 vfox 的全局 Node 目录联接。同一目录中 .node-version 优先于 .nvmrc。支持完整版本号、npm 风格范围（例如 22、>=22 <23、20.x || 22.x）及 lts/*、lts/jod。优先选择本机最高匹配版本。LTS 使用可执行文件旁的 node-releases.json，可重新下载刷新。SDK 目录应采用 vfox 的 cache/nodejs/v-<version>/nodejs-<version> 布局。
+首次安装且尚未配置默认版本时，会自动把该版本写入 `<root>\default`。
 
-临时覆盖当前 PowerShell 窗口的版本，运行 $env:NODE_ROUTE_VERSION = '24.23.0'。在继承了上述设置的 CMD 中，可以用 set "NODE_ROUTE_VERSION=24.23.0"。清空该变量即可恢复自动选版。
+## 管理命令
 
-运行 nodeenv.exe "%SystemRoot%\System32\cmd.exe"（CMD）或 nodeenv.exe $env:ComSpec（PowerShell），可启动一个把真实 SDK 路径放在 PATH 前面的子窗口。该子窗口会沿用启动时选中的版本。npm run 启动的子进程也会继承真实 SDK 路径。
+| 命令 | 说明 |
+|---|---|
+| `node-router install [<spec>]` | 下载、校验 SHA-256 并原子安装匹配的最高版本（别名 `i`；省略参数时读取当前目录 `.node-version`/`.nvmrc`） |
+| `node-router uninstall <version>` | 卸载指定精确版本（别名 `rm`、`remove`） |
+| `node-router list` | 列出已安装版本，并标记当前目录生效版本（`active`）与默认版本（`default`）（别名 `ls`） |
+| `node-router default [<spec>]` | 查看或设置默认版本规格（支持精确版本、范围、`lts/*` 等，保存在 `<root>\default`） |
+| `node-router current` | 显示当前目录解析到的版本、来源与 `node.exe` 路径 |
+| `node-router refresh` | 刷新缓存的 `node-releases.json`（用于离线 LTS 解析） |
+| `node-router setup [<bin-dir>]` | 在指定目录（默认当前 exe 目录）创建/更新全部硬链接 shim |
 
-## 安装与包管理器
+## 选版规则与窗口隔离
 
-默认只查找已安装的 Node。要在缺失时让 vfox 安装匹配的官方 Windows 版本，在当前窗口设置 NODE_ROUTE_AUTO_INSTALL=1 以及指向实际 vfox.exe 的绝对路径 NODE_ROUTE_VFOX。NODE_ROUTE_ROOT 必须对应这套 vfox 使用的 cache 目录。安装只会在执行命令且没有匹配版本时触发。
+转发器按以下优先级决定版本：
 
-corepack、pnpm、pnpx、yarn 与 yarnpkg 走选定 SDK 的 Corepack，由它处理项目的 packageManager 约束及缓存。Node 25 起可以通过 NODE_ROUTE_COREPACK_DIST 指向一份兼容的独立 Corepack 的 dist 目录。npm 和 npx 使用 SDK 自带的 npm。
+1. 当前窗口环境变量 `NODE_ROUTE_VERSION`
+2. 从当前工作目录向上查找到的第一个版本文件（同一目录中 `.node-version` 优先于 `.nvmrc`）
+3. 环境变量 `NODE_ROUTE_DEFAULT`
+4. 数据目录下的 `<root>\default` 文件
 
-这是 Windows 原型。要减少现有 profile 耗时，请把转发器目录放在 Node 安装目录前，并移除 PowerShell 启动时的 vfox 激活调用。单次 Node 调用仍有转发开销。
+- **临时覆盖当前窗口**：PowerShell 运行 `$env:NODE_ROUTE_VERSION = '24'`，CMD 运行 `set "NODE_ROUTE_VERSION=24"`；清空后立即恢复自动选版，不影响其他终端窗口。
+- **启动真实 SDK 子窗口**：运行 `nodeenv.exe $env:ComSpec`（PowerShell）或 `nodeenv.exe "%SystemRoot%\System32\cmd.exe"`（CMD），可把当前选中的真实 SDK 目录放到 `PATH` 最前面，后续子进程直连 `node.exe` 零转发开销。`npm run` 启动的子进程同样继承真实 SDK `PATH`。
+
+## 自动安装与镜像
+
+默认只匹配已安装版本。要在缺失时自动下载并安装，在当前窗口开启：
+
+```powershell
+$env:NODE_ROUTE_AUTO_INSTALL = '1'
+```
+
+自动安装日志与进度全部输出到 `stderr`（同时隔离 `stdin`），不会污染被调用命令的标准输出管道；安装完成后会顺便更新缓存的 `<root>\node-releases.json`。
+
+如需使用国内镜像或内网源，设置 `NODE_ROUTE_MIRROR`（默认 `https://nodejs.org/dist`），会同时作用于 `index.json`、`SHASUMS256.txt` 和安装包下载。
+
+## 包管理器与 Corepack
+
+- `npm` 和 `npx` 直接使用选定 SDK 自带的 `npm-cli.js` / `npx-cli.js`（跳过 `.cmd` 包装器）。
+- `corepack`、`pnpm`、`pnpx`、`yarn`、`yarnpkg` 走选定 SDK 自带的 Corepack；对于不再捆绑 Corepack 的 Node 25+，自动回退到 `NODE_ROUTE_COREPACK_DIST` 或 `<root>\corepack\dist`。
+- 为避免 Corepack 静默联网拉最新版或修改项目的 `package.json`，经由 `corepack`/`pnpm`/`pnpx`/`yarn`/`yarnpkg` 入口启动时，若用户未显式设置，转发器会默认传入 `COREPACK_DEFAULT_TO_LATEST=0` 和 `COREPACK_ENABLE_AUTO_PIN=0`；需要官方默认行为时显式将其设为 `1` 即可。
+
+## 数据目录结构
+
+默认数据目录为 `%LOCALAPPDATA%\NodeRouter`（可通过绝对路径环境变量 `NODE_ROUTE_ROOT` 覆盖）：
+
+```text
+%LOCALAPPDATA%\NodeRouter\
+├── bin\                  # node-router.exe 与 9 个硬链接 shim
+├── versions\             # 已安装的 Node.js SDK（如 v22.22.2\node.exe）
+├── default               # 默认版本规格
+├── node-releases.json    # 缓存的 Node.js 发布索引
+├── locks\                # 并发安装文件锁
+└── corepack\dist\        # 可选的独立 Corepack 回退目录
+```
