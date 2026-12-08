@@ -2,8 +2,13 @@
 name = "node-router"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "Windows Node.js command router for vfox-managed SDKs"
+
+[dependencies]
+node-semver = "2"
+serde_json = "1"
 
 [profile.release]
 strip = "symbols"
