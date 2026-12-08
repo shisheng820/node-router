@@ -12,9 +12,16 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs, io,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{self, Command},
 };
+
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+fn is_directory_entry(meta: &fs::Metadata) -> bool {
+    meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
 
 const SHIM_NAMES: &[&str] = &[
     "node", "npm", "npx", "corepack", "pnpm", "pnpx", "yarn", "yarnpkg", "nodeenv",
@@ -98,7 +105,7 @@ fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
             )));
         }
     };
-    if meta.is_dir() {
+    if is_directory_entry(&meta) {
         return Err(io::Error::other(format!(
             "refusing to replace directory {}",
             target.display()
@@ -649,10 +656,19 @@ fn write_default_file(root: &Path, spec: &str) -> io::Result<()> {
         .map_err(|err| io::Error::other(format!("failed to write {}: {err}", path.display())))
 }
 
-fn ensure_no_extra_args(mut args: impl Iterator<Item = OsString>, usage: &str) -> io::Result<()> {
+fn ensure_no_extra_args(
+    mut args: impl Iterator<Item = OsString>,
+    usage: &str,
+    hint_quote_ranges: bool,
+) -> io::Result<()> {
     if let Some(extra) = args.next() {
+        let suffix = if hint_quote_ranges {
+            " (quote version ranges containing spaces)"
+        } else {
+            ""
+        };
         return Err(io::Error::other(format!(
-            "unexpected argument {:?}; usage: {usage} (quote version ranges containing spaces)",
+            "unexpected argument {:?}; usage: {usage}{suffix}",
             extra.to_string_lossy()
         )));
     }
@@ -671,7 +687,7 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             Ok(0)
         }
         "-V" | "--version" | "version" => {
-            ensure_no_extra_args(args, "node-router --version")?;
+            ensure_no_extra_args(args, "node-router --version", false)?;
             println!("node-router {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
@@ -683,7 +699,7 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                         println!("Usage: node-router install [<spec>]");
                         return Ok(0);
                     }
-                    ensure_no_extra_args(args, "node-router install [<spec>]")?;
+                    ensure_no_extra_args(args, "node-router install [<spec>]", true)?;
                     s.trim().to_owned()
                 }
                 None => {
@@ -718,7 +734,7 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                 println!("Usage: node-router uninstall <exact-version>");
                 return Ok(0);
             }
-            ensure_no_extra_args(args, "node-router uninstall <exact-version>")?;
+            ensure_no_extra_args(args, "node-router uninstall <exact-version>", false)?;
             let version = Version::parse(&raw_str).map_err(io::Error::other)?;
             install::uninstall_version(root, &version)?;
             println!("Uninstalled Node.js v{version}");
@@ -800,7 +816,7 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                     println!("Usage: node-router default [<spec>]");
                     return Ok(0);
                 }
-                ensure_no_extra_args(args, "node-router default [<spec>]")?;
+                ensure_no_extra_args(args, "node-router default [<spec>]", true)?;
                 let spec = s.trim().to_owned();
                 resolve::parse_request(&spec)?;
                 write_default_file(root, &spec)?;
@@ -1022,6 +1038,11 @@ ENVIRONMENT:
 }
 
 fn run_shim(root: &Path, entry: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
+    if !SHIM_NAMES.contains(&entry) {
+        return Err(io::Error::other(format!(
+            "unrecognized shim name {entry:?}; rename to node-router.exe for CLI commands or run `node-router setup`"
+        )));
+    }
     let cwd = env::current_dir()?;
     let selection = select_version(&cwd, root)?;
     let resolved = resolve::resolve(root, &selection.spec, &selection.source)?;
