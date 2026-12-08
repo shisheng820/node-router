@@ -20,10 +20,401 @@ const SHIM_NAMES: &[&str] = &[
     "node", "npm", "npx", "corepack", "pnpm", "pnpx", "yarn", "yarnpkg", "nodeenv",
 ];
 
+/// Embedded marker allowing `setup` to verify that an existing executable in the
+/// target directory belongs to node-router before replacing it.
+#[used]
+static BINARY_MARKER: &[u8; 28] = b"NODE_ROUTER_OWNED_BINARY_V1\0";
+
+/// Maximum file size scanned when checking whether an existing binary belongs to
+/// node-router (real Node.js binaries are ~70+ MB, whereas node-router is <2 MB).
+const MAX_ROUTER_BINARY_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VersionSelection {
     spec: String,
     source: String,
+}
+
+#[derive(Debug, Default)]
+struct SetupReport {
+    linked: usize,
+    copied: usize,
+    renamed_busy: usize,
+    cleaned_old: usize,
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_node_router_binary(path: &Path) -> io::Result<bool> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_ROUTER_BINARY_BYTES {
+        return Ok(false);
+    }
+    let bytes = fs::read(path)?;
+    let marker = std::hint::black_box(BINARY_MARKER.as_slice());
+    if contains_subslice(&bytes, marker) {
+        return Ok(true);
+    }
+    // Compatibility for upgrading from v0.1 / early v0.2 shims prior to BINARY_MARKER
+    Ok(contains_subslice(&bytes, b"NODE_ROUTE_COREPACK_DIST"))
+}
+
+fn is_stale_backup_name(name: &str) -> bool {
+    if !name.starts_with('.') {
+        return false;
+    }
+    name.contains(".exe.old.") || name.ends_with(".exe.v0.1.old")
+}
+
+fn cleanup_stale_backups(bin_dir: &Path) -> usize {
+    let mut cleaned = 0;
+    if let Ok(entries) = fs::read_dir(bin_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && is_stale_backup_name(name)
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                cleaned += 1;
+            }
+        }
+    }
+    cleaned
+}
+
+/// Remove an existing executable, or on Windows `PermissionDenied` (file busy /
+/// currently executing), rename it aside so the new binary/hardlink can be put
+/// in place without killing running processes.
+fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
+    if target.is_dir() {
+        return Err(io::Error::other(format!(
+            "refusing to replace directory {}",
+            target.display()
+        )));
+    }
+    match fs::remove_file(target) {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let file_name = target
+                .file_name()
+                .ok_or_else(|| io::Error::other("invalid target path"))?
+                .to_string_lossy();
+            let pid = process::id();
+            for attempt in 0..16u32 {
+                let suffix = if attempt == 0 {
+                    format!(".{file_name}.old.{pid}")
+                } else {
+                    format!(".{file_name}.old.{pid}.{attempt}")
+                };
+                let aside = target.with_file_name(suffix);
+                if aside.exists() {
+                    let _ = fs::remove_file(&aside);
+                }
+                if fs::rename(target, &aside).is_ok() {
+                    return Ok(true);
+                }
+            }
+            Err(io::Error::other(format!(
+                "failed to replace busy {} (close running processes and retry): {err}",
+                target.display()
+            )))
+        }
+        Err(err) => Err(io::Error::other(format!(
+            "failed to replace {}: {err}",
+            target.display()
+        ))),
+    }
+}
+
+fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<SetupReport> {
+    fs::create_dir_all(bin_dir)?;
+    let master = bin_dir.join("node-router.exe");
+    let same_master = master_src
+        .canonicalize()
+        .ok()
+        .zip(master.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b);
+
+    // Pre-flight check across ALL targets before mutating anything:
+    // - Never replace a directory (even under --force)
+    // - Without --force, refuse to overwrite non-node-router files
+    let check_target = |target: &Path| -> io::Result<()> {
+        if !target.exists() {
+            return Ok(());
+        }
+        if target.is_dir() {
+            return Err(io::Error::other(format!(
+                "refusing to replace directory {}",
+                target.display()
+            )));
+        }
+        if !force && !is_node_router_binary(target)? {
+            return Err(io::Error::other(format!(
+                "refusing to overwrite existing non-node-router file {}; pass --force to overwrite",
+                target.display()
+            )));
+        }
+        Ok(())
+    };
+    if !same_master {
+        check_target(&master)?;
+    }
+    for name in SHIM_NAMES {
+        check_target(&bin_dir.join(format!("{name}.exe")))?;
+    }
+
+    let mut report = SetupReport {
+        cleaned_old: cleanup_stale_backups(bin_dir),
+        ..SetupReport::default()
+    };
+
+    if !same_master {
+        if master.exists() && remove_or_rename_aside(&master)? {
+            report.renamed_busy += 1;
+        }
+        fs::copy(master_src, &master).map_err(|err| {
+            io::Error::other(format!("failed to copy to {}: {err}", master.display()))
+        })?;
+    }
+
+    for name in SHIM_NAMES {
+        let target = bin_dir.join(format!("{name}.exe"));
+        if target.exists() && remove_or_rename_aside(&target)? {
+            report.renamed_busy += 1;
+        }
+        if fs::hard_link(&master, &target).is_ok() {
+            report.linked += 1;
+        } else {
+            fs::copy(&master, &target).map_err(|err| {
+                io::Error::other(format!("failed to create {}: {err}", target.display()))
+            })?;
+            report.copied += 1;
+        }
+    }
+    Ok(report)
+}
+
+fn find_path_node_executables_in(path_var: &OsStr) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join("node.exe");
+        if candidate.is_file() {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn find_path_node_executables() -> Vec<PathBuf> {
+    match env::var_os("PATH") {
+        Some(path_var) => find_path_node_executables_in(&path_var),
+        None => Vec::new(),
+    }
+}
+
+fn run_doctor(root: &Path) -> io::Result<i32> {
+    let mut failures = 0usize;
+    let mut warnings = 0usize;
+
+    println!("node-router {} doctor", env!("CARGO_PKG_VERSION"));
+    println!("----------------------------------------");
+
+    // 1. Data root & legacy vfox cache detection
+    if resolve::is_legacy_vfox_cache(root) {
+        println!(
+            "[FAIL] Data root   : {} (legacy vfox cache!)",
+            root.display()
+        );
+        println!("       Hint        : {}", resolve::legacy_vfox_hint(root));
+        failures += 1;
+    } else {
+        println!("[OK]   Data root   : {}", root.display());
+    }
+
+    // 2. Installed versions
+    match resolve::list_installed(root) {
+        Ok(installed) if installed.is_empty() => {
+            println!(
+                "[FAIL] Installed   : none in {}",
+                root.join("versions").display()
+            );
+            println!("       Hint        : run `node-router install lts/*`");
+            failures += 1;
+        }
+        Ok(installed) => {
+            let list: Vec<String> = installed.iter().rev().map(|v| format!("v{v}")).collect();
+            println!(
+                "[OK]   Installed   : {} ({})",
+                installed.len(),
+                list.join(", ")
+            );
+        }
+        Err(err) => {
+            println!("[FAIL] Installed   : {err}");
+            failures += 1;
+        }
+    }
+
+    // 3. Default version & resolvability
+    match read_default_selection(root) {
+        Ok(Some(def)) => match resolve::resolve_installed_only(root, &def.spec) {
+            Ok(Some(sdk)) => {
+                println!(
+                    "[OK]   Default     : {} ({}) -> v{}",
+                    def.spec, def.source, sdk.version
+                );
+            }
+            Ok(None) => {
+                println!(
+                    "[FAIL] Default     : {} ({}) does not match any installed version",
+                    def.spec, def.source
+                );
+                println!(
+                    "       Hint        : run `node-router install {}`",
+                    def.spec
+                );
+                failures += 1;
+            }
+            Err(err) => {
+                println!(
+                    "[FAIL] Default     : {} ({}) -> {err}",
+                    def.spec, def.source
+                );
+                failures += 1;
+            }
+        },
+        Ok(None) => {
+            println!("[FAIL] Default     : not configured");
+            println!("       Hint        : run `node-router default <version>`");
+            failures += 1;
+        }
+        Err(err) => {
+            println!("[FAIL] Default     : {err}");
+            failures += 1;
+        }
+    }
+
+    // 4. Current directory resolution
+    if let Ok(cwd) = env::current_dir() {
+        match select_version(&cwd, root) {
+            Ok(sel) => match resolve::resolve_installed_only(root, &sel.spec) {
+                Ok(Some(sdk)) => {
+                    println!(
+                        "[OK]   Current dir : {} ({}) -> v{}",
+                        sel.spec, sel.source, sdk.version
+                    );
+                }
+                Ok(None) => {
+                    println!(
+                        "[WARN] Current dir : {} ({}) is not installed",
+                        sel.spec, sel.source
+                    );
+                    warnings += 1;
+                }
+                Err(err) => {
+                    println!(
+                        "[WARN] Current dir : {} ({}) -> {err}",
+                        sel.spec, sel.source
+                    );
+                    warnings += 1;
+                }
+            },
+            Err(err) => {
+                println!("[WARN] Current dir : {err}");
+                warnings += 1;
+            }
+        }
+    }
+
+    // 5. Cached LTS release index
+    match resolve::load_cached_releases(root) {
+        Ok(releases) => {
+            println!("[OK]   LTS index   : {} releases cached", releases.len());
+        }
+        Err(_) => {
+            println!(
+                "[WARN] LTS index   : node-releases.json not cached (offline `lts/*` unavailable)"
+            );
+            println!("       Hint        : run `node-router refresh`");
+            warnings += 1;
+        }
+    }
+
+    // 6. PATH ordering check
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let nodes = find_path_node_executables();
+    match nodes.first() {
+        Some(first) => {
+            let is_ours = is_node_router_binary(first).unwrap_or(false);
+            if is_ours {
+                println!("[OK]   PATH node   : {}", first.display());
+            } else {
+                println!(
+                    "[WARN] PATH node   : {} precedes node-router in PATH",
+                    first.display()
+                );
+                if let Some(dir) = &exe_dir {
+                    println!(
+                        "       Hint        : place {} before {} in PATH",
+                        dir.display(),
+                        first.parent().unwrap_or(first).display()
+                    );
+                }
+                warnings += 1;
+            }
+        }
+        None => {
+            println!("[WARN] PATH node   : no node.exe found in PATH");
+            if let Some(dir) = &exe_dir {
+                println!(
+                    "       Hint        : run `node-router setup` and add {} to PATH",
+                    dir.display()
+                );
+            }
+            warnings += 1;
+        }
+    }
+
+    // 7. Standalone Corepack fallback check (informational)
+    let managed_cp = root.join("corepack").join("dist").join("pnpm.js");
+    if let Some(raw) = env::var_os("NODE_ROUTE_COREPACK_DIST")
+        && !raw.is_empty()
+    {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() && p.join("pnpm.js").is_file() {
+            println!(
+                "[OK]   Corepack    : standalone fallback at {}",
+                p.display()
+            );
+        } else {
+            println!(
+                "[WARN] Corepack    : NODE_ROUTE_COREPACK_DIST={} is missing pnpm.js",
+                p.display()
+            );
+            warnings += 1;
+        }
+    } else if managed_cp.is_file() {
+        println!(
+            "[OK]   Corepack    : standalone fallback at {}",
+            root.join("corepack").join("dist").display()
+        );
+    } else {
+        println!(
+            "[OK]   Corepack    : using SDK-bundled Corepack (Node 25+ needs standalone dist)"
+        );
+    }
+
+    println!("----------------------------------------");
+    println!("Summary: {failures} failure(s), {warnings} warning(s)");
+    Ok(if failures == 0 { 0 } else { 1 })
 }
 
 fn resolve_root() -> io::Result<PathBuf> {
@@ -123,9 +514,12 @@ fn select_version(dir: &Path, root: &Path) -> io::Result<VersionSelection> {
     if let Some(default) = read_default_selection(root)? {
         return Ok(default);
     }
-    Err(io::Error::other(
-        "no default Node.js version configured; run `node-router default <version>` or set NODE_ROUTE_DEFAULT",
-    ))
+    let mut msg = "no default Node.js version configured; run `node-router default <version>` or set NODE_ROUTE_DEFAULT".to_owned();
+    if resolve::is_legacy_vfox_cache(root) {
+        msg.push_str("\nhint: ");
+        msg.push_str(&resolve::legacy_vfox_hint(root));
+    }
+    Err(io::Error::other(msg))
 }
 
 fn prepend_path(sdk: &Path, existing: Option<&OsStr>) -> OsString {
@@ -282,6 +676,9 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                     "No Node.js versions installed in {}",
                     root.join("versions").display()
                 );
+                if resolve::is_legacy_vfox_cache(root) {
+                    eprintln!("node-router: hint: {}", resolve::legacy_vfox_hint(root));
+                }
                 return Ok(0);
             }
             let cwd = env::current_dir().ok();
@@ -383,64 +780,90 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             );
             Ok(0)
         }
+        "doctor" => run_doctor(root),
         "setup" => {
             let exe = env::current_exe()?;
-            let bin_dir = match args.next() {
-                Some(arg) => {
-                    let p = PathBuf::from(arg);
+            let mut force = false;
+            let mut target_dir: Option<PathBuf> = None;
+            for arg in args {
+                let s = arg.to_string_lossy();
+                if s == "--force" || s == "-f" {
+                    force = true;
+                } else if s == "-h" || s == "--help" {
+                    println!("Usage: node-router setup [--force] [<bin-dir>]");
+                    return Ok(0);
+                } else if s.starts_with('-') {
+                    return Err(io::Error::other(format!(
+                        "unknown option {s:?}; usage: node-router setup [--force] [<bin-dir>]"
+                    )));
+                } else if target_dir.is_none() {
+                    let p = PathBuf::from(&arg);
                     if !p.is_absolute() {
                         return Err(io::Error::other(
                             "setup target directory must be an absolute path",
                         ));
                     }
-                    p
+                    target_dir = Some(p);
+                } else {
+                    return Err(io::Error::other(format!(
+                        "unexpected argument {s:?}; usage: node-router setup [--force] [<bin-dir>]"
+                    )));
                 }
+            }
+            let bin_dir = match target_dir {
+                Some(p) => p,
                 None => exe
                     .parent()
                     .ok_or_else(|| io::Error::other("cannot determine executable directory"))?
                     .to_path_buf(),
             };
-            fs::create_dir_all(&bin_dir)?;
-            let master = bin_dir.join("node-router.exe");
-            let same_master = exe
-                .canonicalize()
-                .ok()
-                .zip(master.canonicalize().ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same_master {
-                fs::copy(&exe, &master).map_err(|err| {
-                    io::Error::other(format!("failed to copy to {}: {err}", master.display()))
-                })?;
-            }
-            let mut linked = 0usize;
-            let mut copied = 0usize;
-            for name in SHIM_NAMES {
-                let target = bin_dir.join(format!("{name}.exe"));
-                if target.exists() {
-                    fs::remove_file(&target).map_err(|err| {
-                        io::Error::other(format!(
-                            "failed to replace {} (close running Node processes and retry): {err}",
-                            target.display()
-                        ))
-                    })?;
-                }
-                if fs::hard_link(&master, &target).is_ok() {
-                    linked += 1;
-                } else {
-                    fs::copy(&master, &target).map_err(|err| {
-                        io::Error::other(format!("failed to create {}: {err}", target.display()))
-                    })?;
-                    copied += 1;
-                }
-            }
+            let report = setup_shims(&exe, &bin_dir, force)?;
             println!(
-                "Shims ready in {} ({linked} hardlinked, {copied} copied)",
-                bin_dir.display()
+                "Shims ready in {} ({} hardlinked, {} copied)",
+                bin_dir.display(),
+                report.linked,
+                report.copied
             );
+            if report.renamed_busy > 0 {
+                println!(
+                    "Note: {} running shim(s) were renamed aside (.old.*) and will be cleaned on next setup.",
+                    report.renamed_busy
+                );
+            }
+            if report.cleaned_old > 0 {
+                println!(
+                    "Cleaned {} stale .old.* shim backup(s).",
+                    report.cleaned_old
+                );
+            }
             println!(
                 "Ensure {} is ahead of other Node paths in PATH.",
                 bin_dir.display()
             );
+            // Post-setup health check: alert immediately if default Node is missing or legacy env lingers
+            if resolve::is_legacy_vfox_cache(root) {
+                eprintln!("node-router: warning: {}", resolve::legacy_vfox_hint(root));
+            } else {
+                match read_default_selection(root)? {
+                    Some(def) => {
+                        if resolve::resolve_installed_only(root, &def.spec)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
+                            eprintln!(
+                                "node-router: warning: default {:?} ({}) is not installed yet; run `node-router install {}`",
+                                def.spec, def.source, def.spec
+                            );
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "node-router: note: no default Node.js configured yet; run `node-router install lts/*`"
+                        );
+                    }
+                }
+            }
             Ok(0)
         }
         other => Err(io::Error::other(format!(
@@ -455,24 +878,27 @@ fn print_help(root: &Path) {
 node-router {ver} - Self-contained Windows Node.js version manager & router
 
 USAGE:
-  node-router install [<spec>]     Download, verify SHA-256, and install Node.js
-  node-router uninstall <version>  Remove an installed Node.js version
-  node-router list                 List installed Node.js versions (alias: ls)
-  node-router default [<spec>]     Show or set the default version spec
-  node-router current              Show resolved Node.js version for current directory
-  node-router refresh              Refresh cached node-releases.json for LTS lookup
-  node-router setup [<bin-dir>]    Create/update hardlinked shims (node, npm, npx, ...)
+  node-router install [<spec>]             Download, verify SHA-256, and install Node.js
+  node-router uninstall <version>          Remove an installed Node.js version
+  node-router list                         List installed Node.js versions (alias: ls)
+  node-router default [<spec>]             Show or set the default version spec
+  node-router current                      Show resolved Node.js version for current directory
+  node-router doctor                       Check data root, installed versions, default, and PATH
+  node-router refresh                      Refresh cached node-releases.json for LTS lookup
+  node-router setup [--force] [<bin-dir>]  Create/update hardlinked shims (node, npm, npx, ...)
 
 DATA ROOT:
   {root} (override with NODE_ROUTE_ROOT)
 
 ENVIRONMENT:
-  NODE_ROUTE_ROOT           Data directory (default: %LOCALAPPDATA%\\NodeRouter)
-  NODE_ROUTE_VERSION        Temporary version override for current terminal window
-  NODE_ROUTE_DEFAULT        Default version spec override (over `<root>\\default`)
-  NODE_ROUTE_AUTO_INSTALL=1 Auto-install missing Node.js version on command invocation
-  NODE_ROUTE_MIRROR         Release mirror base URL (default: https://nodejs.org/dist)
-  NODE_ROUTE_COREPACK_DIST  Standalone Corepack dist directory (for Node 25+)",
+  NODE_ROUTE_ROOT                 Data directory (default: %LOCALAPPDATA%\\NodeRouter)
+  NODE_ROUTE_VERSION              Temporary version override for current terminal window
+  NODE_ROUTE_DEFAULT              Default version spec override (over `<root>\\default`)
+  NODE_ROUTE_AUTO_INSTALL=1       Auto-install missing Node.js version on command invocation
+  NODE_ROUTE_MIRROR               HTTPS release mirror URL (default: https://nodejs.org/dist)
+  NODE_ROUTE_SHASUM_FROM_MIRROR=1 Fetch SHASUMS256.txt from mirror instead of nodejs.org
+  NODE_ROUTE_ALLOW_INSECURE_HTTP=1 Allow plain http:// in NODE_ROUTE_MIRROR (not recommended)
+  NODE_ROUTE_COREPACK_DIST        Standalone Corepack dist directory (for Node 25+)",
         ver = env!("CARGO_PKG_VERSION"),
         root = root.display()
     );
@@ -645,6 +1071,78 @@ mod tests {
             resolve_corepack_script(&sdk, &base, "pnpm").unwrap(),
             bundled_pnpm
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn setup_refuses_foreign_binaries_unless_forced_and_cleans_stale_old() {
+        let base = env::temp_dir().join(format!("node-router-test-setup-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Fake master containing the embedded ownership marker
+        let master_src = src_dir.join("node-router.exe");
+        let mut fake_router = b"MZ_FAKE_ROUTER_".to_vec();
+        fake_router.extend_from_slice(BINARY_MARKER);
+        fs::write(&master_src, &fake_router).unwrap();
+        assert!(is_node_router_binary(&master_src).unwrap());
+
+        // Foreign node.exe without marker
+        let foreign_node = bin_dir.join("node.exe");
+        fs::write(&foreign_node, b"MZ_FOREIGN_NODE_BINARY").unwrap();
+        assert!(!is_node_router_binary(&foreign_node).unwrap());
+
+        // Without --force: setup must abort before modifying anything
+        let err = setup_shims(&master_src, &bin_dir, false).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert_eq!(fs::read(&foreign_node).unwrap(), b"MZ_FOREIGN_NODE_BINARY");
+        assert!(!bin_dir.join("npm.exe").exists());
+
+        // Stale .old.* backup present
+        let stale = bin_dir.join(".npx.exe.old.99999");
+        fs::write(&stale, b"old").unwrap();
+
+        // With --force: succeeds and cleans stale .old.*
+        let report = setup_shims(&master_src, &bin_dir, true).unwrap();
+        assert_eq!(report.linked + report.copied, SHIM_NAMES.len());
+        assert_eq!(report.cleaned_old, 1);
+        assert!(!stale.exists());
+        assert!(is_node_router_binary(&foreign_node).unwrap());
+
+        // Subsequent setup without --force succeeds because files are now owned by node-router
+        let report2 = setup_shims(&master_src, &bin_dir, false).unwrap();
+        assert_eq!(report2.linked + report2.copied, SHIM_NAMES.len());
+
+        // A directory named `node.exe` must be rejected even with --force and never renamed aside
+        let dir_conflict_bin = base.join("bin-dir-conflict");
+        fs::create_dir_all(dir_conflict_bin.join("node.exe")).unwrap();
+        let err_dir = setup_shims(&master_src, &dir_conflict_bin, true).unwrap_err();
+        assert!(
+            err_dir
+                .to_string()
+                .contains("refusing to replace directory")
+        );
+        assert!(dir_conflict_bin.join("node.exe").is_dir());
+        assert!(!dir_conflict_bin.join("npm.exe").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_scanner_skips_empty_segments() {
+        let base = env::temp_dir().join(format!("node-router-test-path-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fake_node = base.join("node.exe");
+        fs::write(&fake_node, b"MZ").unwrap();
+
+        let path_val = OsString::from(format!(";;{};;", base.display()));
+        let found = find_path_node_executables_in(&path_val);
+        assert_eq!(found, vec![fake_node]);
 
         let _ = fs::remove_dir_all(&base);
     }

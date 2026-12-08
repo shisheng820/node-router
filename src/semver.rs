@@ -50,6 +50,18 @@ impl Version {
         }
     }
 
+    /// Lowest possible prerelease for `(major, minor, patch)`, i.e. `M.m.p-0`.
+    /// Used for npm-compatible exclusive upper bounds (`<M`, `<M.m`, `<=M`, `~`, `^`)
+    /// so prereleases of the upper boundary version are excluded.
+    fn prerelease_zero(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            pre: vec![PreId::Numeric(0)],
+        }
+    }
+
     pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
     }
@@ -306,11 +318,14 @@ fn expand_tilde(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
         (None, _, _) => Ok(vec![Comparator::new(CompOp::Gte, Version::new(0, 0, 0))]),
         (Some(maj), None, _) => Ok(vec![
             Comparator::new(CompOp::Gte, Version::new(maj, 0, 0)),
-            Comparator::new(CompOp::Lt, Version::new(inc(maj, full)?, 0, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(inc(maj, full)?, 0, 0)),
         ]),
         (Some(maj), Some(min), None) => Ok(vec![
             Comparator::new(CompOp::Gte, Version::new(maj, min, 0)),
-            Comparator::new(CompOp::Lt, Version::new(maj, inc(min, full)?, 0)),
+            Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(maj, inc(min, full)?, 0),
+            ),
         ]),
         (Some(maj), Some(min), Some(pat)) => Ok(vec![
             Comparator::new(
@@ -322,7 +337,10 @@ fn expand_tilde(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
                     pre: p.pre,
                 },
             ),
-            Comparator::new(CompOp::Lt, Version::new(maj, inc(min, full)?, 0)),
+            Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(maj, inc(min, full)?, 0),
+            ),
         ]),
     }
 }
@@ -332,15 +350,15 @@ fn expand_caret(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
         (None, _, _) => Ok(vec![Comparator::new(CompOp::Gte, Version::new(0, 0, 0))]),
         (Some(maj), None, _) => Ok(vec![
             Comparator::new(CompOp::Gte, Version::new(maj, 0, 0)),
-            Comparator::new(CompOp::Lt, Version::new(inc(maj, full)?, 0, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(inc(maj, full)?, 0, 0)),
         ]),
         (Some(0), Some(min), None) => Ok(vec![
             Comparator::new(CompOp::Gte, Version::new(0, min, 0)),
-            Comparator::new(CompOp::Lt, Version::new(0, inc(min, full)?, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(0, inc(min, full)?, 0)),
         ]),
         (Some(maj), Some(min), None) => Ok(vec![
             Comparator::new(CompOp::Gte, Version::new(maj, min, 0)),
-            Comparator::new(CompOp::Lt, Version::new(inc(maj, full)?, 0, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(inc(maj, full)?, 0, 0)),
         ]),
         (Some(0), Some(0), Some(pat)) => Ok(vec![
             Comparator::new(
@@ -352,7 +370,7 @@ fn expand_caret(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
                     pre: p.pre,
                 },
             ),
-            Comparator::new(CompOp::Lt, Version::new(0, 0, inc(pat, full)?)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(0, 0, inc(pat, full)?)),
         ]),
         (Some(0), Some(min), Some(pat)) => Ok(vec![
             Comparator::new(
@@ -364,7 +382,7 @@ fn expand_caret(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
                     pre: p.pre,
                 },
             ),
-            Comparator::new(CompOp::Lt, Version::new(0, inc(min, full)?, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(0, inc(min, full)?, 0)),
         ]),
         (Some(maj), Some(min), Some(pat)) => Ok(vec![
             Comparator::new(
@@ -376,7 +394,7 @@ fn expand_caret(p: Partial, full: &str) -> Result<Vec<Comparator>, String> {
                     pre: p.pre,
                 },
             ),
-            Comparator::new(CompOp::Lt, Version::new(inc(maj, full)?, 0, 0)),
+            Comparator::new(CompOp::Lt, Version::prerelease_zero(inc(maj, full)?, 0, 0)),
         ]),
     }
 }
@@ -387,11 +405,14 @@ fn expand_op(op: &str, p: Partial, full: &str) -> Result<Vec<Comparator>, String
             (None, _, _) => Ok(vec![Comparator::new(CompOp::Gte, Version::new(0, 0, 0))]),
             (Some(maj), None, _) => Ok(vec![
                 Comparator::new(CompOp::Gte, Version::new(maj, 0, 0)),
-                Comparator::new(CompOp::Lt, Version::new(inc(maj, full)?, 0, 0)),
+                Comparator::new(CompOp::Lt, Version::prerelease_zero(inc(maj, full)?, 0, 0)),
             ]),
             (Some(maj), Some(min), None) => Ok(vec![
                 Comparator::new(CompOp::Gte, Version::new(maj, min, 0)),
-                Comparator::new(CompOp::Lt, Version::new(maj, inc(min, full)?, 0)),
+                Comparator::new(
+                    CompOp::Lt,
+                    Version::prerelease_zero(maj, inc(min, full)?, 0),
+                ),
             ]),
             (Some(maj), Some(min), Some(pat)) => Ok(vec![Comparator::new(
                 CompOp::Exact,
@@ -413,7 +434,10 @@ fn expand_op(op: &str, p: Partial, full: &str) -> Result<Vec<Comparator>, String
             },
         )]),
         ">" => match (p.major, p.minor, p.patch) {
-            (None, _, _) => Ok(vec![Comparator::new(CompOp::Lt, Version::new(0, 0, 0))]),
+            (None, _, _) => Ok(vec![Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(0, 0, 0),
+            )]),
             (Some(maj), None, _) => Ok(vec![Comparator::new(
                 CompOp::Gte,
                 Version::new(inc(maj, full)?, 0, 0),
@@ -432,24 +456,38 @@ fn expand_op(op: &str, p: Partial, full: &str) -> Result<Vec<Comparator>, String
                 },
             )]),
         },
-        "<" => Ok(vec![Comparator::new(
-            CompOp::Lt,
-            Version {
-                major: p.major.unwrap_or(0),
-                minor: p.minor.unwrap_or(0),
-                patch: p.patch.unwrap_or(0),
-                pre: p.pre,
-            },
-        )]),
+        "<" => match (p.major, p.minor, p.patch) {
+            (None, _, _) => Ok(vec![Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(0, 0, 0),
+            )]),
+            (Some(maj), None, _) => Ok(vec![Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(maj, 0, 0),
+            )]),
+            (Some(maj), Some(min), None) => Ok(vec![Comparator::new(
+                CompOp::Lt,
+                Version::prerelease_zero(maj, min, 0),
+            )]),
+            (Some(maj), Some(min), Some(pat)) => Ok(vec![Comparator::new(
+                CompOp::Lt,
+                Version {
+                    major: maj,
+                    minor: min,
+                    patch: pat,
+                    pre: p.pre,
+                },
+            )]),
+        },
         "<=" => match (p.major, p.minor, p.patch) {
             (None, _, _) => Ok(vec![Comparator::new(CompOp::Gte, Version::new(0, 0, 0))]),
             (Some(maj), None, _) => Ok(vec![Comparator::new(
                 CompOp::Lt,
-                Version::new(inc(maj, full)?, 0, 0),
+                Version::prerelease_zero(inc(maj, full)?, 0, 0),
             )]),
             (Some(maj), Some(min), None) => Ok(vec![Comparator::new(
                 CompOp::Lt,
-                Version::new(maj, inc(min, full)?, 0),
+                Version::prerelease_zero(maj, inc(min, full)?, 0),
             )]),
             (Some(maj), Some(min), Some(pat)) => Ok(vec![Comparator::new(
                 CompOp::Lte,
@@ -527,20 +565,28 @@ fn parse_comparator_set(branch: &str, full: &str) -> Result<ComparatorSet, Strin
     if tokens.is_empty() {
         return Err(format!("invalid version range {full:?}"));
     }
-    // Check hyphen range: `<partial> - <partial>`
-    if tokens.len() == 3 && tokens[1] == "-" {
-        let left = parse_partial(tokens[0], full)?;
-        let right = parse_partial(tokens[2], full)?;
-        return Ok(ComparatorSet(expand_hyphen(left, right, full)?));
-    }
-    if tokens.contains(&"-") {
-        return Err(format!("invalid hyphen range {full:?}"));
-    }
 
     let mut comparators = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i];
+        if tok == "-" {
+            return Err(format!("invalid hyphen range {full:?}"));
+        }
+        // Hyphen range inside a comparator set: `<partial> - <partial>`
+        if i + 2 < tokens.len() && tokens[i + 1] == "-" {
+            if !split_op(tok).0.is_empty() || !split_op(tokens[i + 2]).0.is_empty() {
+                return Err(format!("invalid hyphen range {full:?}"));
+            }
+            if i + 3 < tokens.len() && tokens[i + 3] == "-" {
+                return Err(format!("invalid hyphen range {full:?}"));
+            }
+            let left = parse_partial(tok, full)?;
+            let right = parse_partial(tokens[i + 2], full)?;
+            comparators.extend(expand_hyphen(left, right, full)?);
+            i += 3;
+            continue;
+        }
         let (op, rest) = split_op(tok);
         let ver_token = if rest.is_empty() {
             // Operator separated by whitespace from version, e.g. `>= 22`
@@ -674,6 +720,33 @@ mod tests {
         assert!(!Range::parse("*").unwrap().satisfies(&v_pre));
         assert!(Range::parse(">=22.0.0-alpha.0").unwrap().satisfies(&v_pre));
         assert!(!Range::parse(">=22.0.0-alpha.2").unwrap().satisfies(&v_pre));
+
+        // Regression tests matching official npm node-semver upper-bound (-0) semantics
+        let cases = [
+            ("22.0.0-rc.1", ">=22.0.0-rc.1 <22", false),
+            ("22.0.0-rc.1", ">=22.0.0-rc.1 <22.0.0", true),
+            ("22.0.0-rc.1", ">=22.0.0-rc.1 <=22", true),
+            ("22.0.0-rc.1", ">=22.0.0-rc.1 <23", true),
+            ("22.0.0-rc.1", "^22.0.0-rc.1", true),
+            ("23.0.0-alpha.1", ">=23.0.0-alpha.1 ^22.0.0-rc.1", false),
+            ("22.1.0-alpha.1", ">=22.1.0-alpha.1 <22.1", false),
+            ("22.1.0-alpha.1", ">=22.1.0-alpha.1 <22.1.0", true),
+            ("22.1.0-alpha.1", ">=22.1.0-alpha.1 ~22.0.0", false),
+            ("22.1.0-alpha.1", "~22.1.0-alpha.1", true),
+            ("22.2.0-alpha.1", ">=22.2.0-alpha.1 ~22.1.0-alpha.1", false),
+            ("23.0.0-alpha.1", ">=23.0.0-alpha.1 <=22", false),
+            ("23.0.0-alpha.1", ">=23.0.0-alpha.1 22", false),
+            ("23.0.0-alpha.1", ">=23.0.0-alpha.1 20 - 22", false),
+        ];
+        for (ver, range_str, expected) in cases {
+            let v = Version::parse(ver).unwrap();
+            let r = Range::parse(range_str).unwrap();
+            assert_eq!(
+                r.satisfies(&v),
+                expected,
+                "semver mismatch for {ver} against {range_str:?}"
+            );
+        }
     }
 
     #[test]

@@ -24,17 +24,92 @@ pub fn target_zip_key() -> &'static str {
     }
 }
 
-pub fn mirror_url() -> io::Result<String> {
-    let raw = match env::var("NODE_ROUTE_MIRROR") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_owned(),
-        _ => DEFAULT_MIRROR.to_owned(),
-    };
-    if !raw.starts_with("https://") && !raw.starts_with("http://") {
-        return Err(io::Error::other(format!(
-            "NODE_ROUTE_MIRROR must start with https:// or http:// (got {raw:?})"
-        )));
+pub fn allow_insecure_http() -> bool {
+    env::var("NODE_ROUTE_ALLOW_INSECURE_HTTP").is_ok_and(|v| v.trim() == "1")
+}
+
+pub fn validate_mirror_url(raw: &str, allow_http: bool) -> io::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_MIRROR.to_owned());
     }
-    Ok(raw.trim_end_matches('/').to_owned())
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(io::Error::other(
+            "NODE_ROUTE_MIRROR must not contain whitespace or control characters",
+        ));
+    }
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        io::Error::other(format!(
+            "NODE_ROUTE_MIRROR must start with https:// (got {trimmed:?})"
+        ))
+    })?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    match scheme_lower.as_str() {
+        "https" => {}
+        "http" => {
+            if !allow_http {
+                return Err(io::Error::other(
+                    "NODE_ROUTE_MIRROR must use https://; set NODE_ROUTE_ALLOW_INSECURE_HTTP=1 only if you explicitly trust plain HTTP",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::other(format!(
+                "NODE_ROUTE_MIRROR must use https:// (unsupported scheme {scheme:?})"
+            )));
+        }
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(io::Error::other(
+            "NODE_ROUTE_MIRROR must not contain query (?) or fragment (#)",
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(io::Error::other(
+            "NODE_ROUTE_MIRROR must not embed userinfo credentials (user:pass@)",
+        ));
+    }
+    let host = if authority.starts_with('[') {
+        // IPv6 literal, e.g. [::1] or [::1]:8080
+        match authority.find(']') {
+            Some(end) if end > 1 => &authority[1..end],
+            _ => "",
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(io::Error::other(
+            "NODE_ROUTE_MIRROR must include a non-empty host",
+        ));
+    }
+    let normalized_rest = rest.trim_end_matches('/');
+    Ok(format!("{scheme_lower}://{normalized_rest}"))
+}
+
+pub fn mirror_url() -> io::Result<String> {
+    let raw = env::var("NODE_ROUTE_MIRROR").unwrap_or_default();
+    validate_mirror_url(&raw, allow_insecure_http())
+}
+
+/// Official `https://nodejs.org/dist` is the default trust anchor for `SHASUMS256.txt`
+/// even when the archive itself is downloaded from a third-party mirror, so a mirror
+/// cannot silently tamper with both the zip and its checksum manifest.
+pub fn resolve_shasum_origin(mirror: &str, trust_mirror_shasum: bool) -> String {
+    if trust_mirror_shasum {
+        mirror.to_owned()
+    } else {
+        DEFAULT_MIRROR.to_owned()
+    }
+}
+
+fn shasum_origin(mirror: &str) -> (String, bool) {
+    let trust_mirror = env::var("NODE_ROUTE_SHASUM_FROM_MIRROR").is_ok_and(|v| v.trim() == "1");
+    (resolve_shasum_origin(mirror, trust_mirror), trust_mirror)
 }
 
 pub fn system_tool(name: &str) -> io::Result<PathBuf> {
@@ -45,13 +120,22 @@ pub fn system_tool(name: &str) -> io::Result<PathBuf> {
     Ok(sys_root.join("System32").join(name))
 }
 
-pub fn fetch_bytes(url: &str, max_time_secs: u32) -> io::Result<Vec<u8>> {
+fn proto_spec(allow_http: bool) -> &'static str {
+    if allow_http { "=http,https" } else { "=https" }
+}
+
+pub fn fetch_bytes(url: &str, max_time_secs: u32, allow_http: bool) -> io::Result<Vec<u8>> {
     let curl = system_tool("curl.exe")?;
     let max_time = max_time_secs.to_string();
+    let proto = proto_spec(allow_http);
     let output = Command::new(&curl)
         .args([
             "-q",
             "-fsSL",
+            "--proto",
+            proto,
+            "--proto-redir",
+            proto,
             "--retry",
             "2",
             "--connect-timeout",
@@ -79,12 +163,17 @@ pub fn fetch_bytes(url: &str, max_time_secs: u32) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn download_file(url: &str, dest: &Path) -> io::Result<()> {
+fn download_file(url: &str, dest: &Path, allow_http: bool) -> io::Result<()> {
     let curl = system_tool("curl.exe")?;
+    let proto = proto_spec(allow_http);
     let status = Command::new(&curl)
         .args([
             "-q",
             "-fSL",
+            "--proto",
+            proto,
+            "--proto-redir",
+            proto,
             "--retry",
             "2",
             "--connect-timeout",
@@ -187,12 +276,30 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         return Ok(final_dir);
     }
 
+    let allow_http = allow_insecure_http();
     let mirror = mirror_url()?;
+    let (shasum_base, using_mirror_shasum) = shasum_origin(&mirror);
     let stem = format!("node-v{version}-win-{WIN_ARCH}");
     let archive_name = format!("{stem}.zip");
-    let base_url = format!("{mirror}/v{version}");
+    let download_base = format!("{mirror}/v{version}");
+    let shasum_url = format!("{shasum_base}/v{version}/SHASUMS256.txt");
+    // Official nodejs.org checksum fetches are always strictly HTTPS even if HTTP mirror is enabled
+    let shasum_allow_http = using_mirror_shasum && allow_http;
 
-    let shasums_bytes = fetch_bytes(&format!("{base_url}/SHASUMS256.txt"), 30)?;
+    if using_mirror_shasum && mirror != DEFAULT_MIRROR {
+        eprintln!(
+            "node-router: warning: using mirror SHASUMS256.txt from {shasum_base} (NODE_ROUTE_SHASUM_FROM_MIRROR=1)"
+        );
+    }
+    let shasums_bytes = fetch_bytes(&shasum_url, 30, shasum_allow_http).map_err(|err| {
+        if !using_mirror_shasum && mirror != DEFAULT_MIRROR {
+            io::Error::other(format!(
+                "{err} (official checksum verification requires access to {DEFAULT_MIRROR}; for air-gapped mirrors set NODE_ROUTE_SHASUM_FROM_MIRROR=1)"
+            ))
+        } else {
+            err
+        }
+    })?;
     let shasums_text = String::from_utf8(shasums_bytes)
         .map_err(|err| io::Error::other(format!("invalid UTF-8 in SHASUMS256.txt: {err}")))?;
     let expected_sha = parse_shasum(&shasums_text, &archive_name)?;
@@ -205,9 +312,13 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
 
     let zip_path = staging.0.join(&archive_name);
     eprintln!("node-router: downloading Node.js v{version} ({WIN_ARCH}) from {mirror}...");
-    download_file(&format!("{base_url}/{archive_name}"), &zip_path)?;
+    download_file(
+        &format!("{download_base}/{archive_name}"),
+        &zip_path,
+        allow_http,
+    )?;
 
-    eprintln!("node-router: verifying SHA-256...");
+    eprintln!("node-router: verifying SHA-256 against {shasum_base}...");
     let actual_sha = sha256::hash_file(&zip_path)?;
     if actual_sha != expected_sha {
         return Err(io::Error::other(format!(
@@ -288,5 +399,59 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *node-v22.22.2-
             "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         );
         assert!(parse_shasum(sample, "missing.zip").is_err());
+    }
+
+    #[test]
+    fn mirror_url_enforces_https_and_separates_shasum_trust() {
+        assert_eq!(validate_mirror_url("", false).unwrap(), DEFAULT_MIRROR);
+        assert_eq!(
+            validate_mirror_url("https://npmmirror.com/mirrors/node/", false).unwrap(),
+            "https://npmmirror.com/mirrors/node"
+        );
+        // Case-insensitive scheme normalized to lowercase
+        assert_eq!(
+            validate_mirror_url("HTTPS://nodejs.org/dist/", false).unwrap(),
+            "https://nodejs.org/dist"
+        );
+        assert_eq!(
+            validate_mirror_url("HTTP://127.0.0.1:8080/", true).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_mirror_url("http://[::1]:8080/dist", true).unwrap(),
+            "http://[::1]:8080/dist"
+        );
+        // Plain HTTP rejected unless opted in
+        assert!(validate_mirror_url("http://127.0.0.1:8080", false).is_err());
+        assert!(validate_mirror_url("HTTP://127.0.0.1:8080", false).is_err());
+        // Reject non-http(s), empty host, query, fragment, whitespace, and credentials
+        for bad in [
+            "file:///C:/temp",
+            "https://",
+            "https:///dist",
+            "https://:8080/dist",
+            "https://[]/dist",
+            "https://nodejs.org/dist?token=abc",
+            "https://nodejs.org/dist#frag",
+            "https://user:secret@nodejs.org/dist",
+            "https://nodejs.org/my dist",
+        ] {
+            assert!(
+                validate_mirror_url(bad, true).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // Checksums default to official nodejs.org even when mirror is third-party
+        assert_eq!(
+            resolve_shasum_origin("https://npmmirror.com/mirrors/node", false),
+            DEFAULT_MIRROR
+        );
+        assert_eq!(
+            resolve_shasum_origin("https://npmmirror.com/mirrors/node", true),
+            "https://npmmirror.com/mirrors/node"
+        );
+        assert_eq!(proto_spec(false), "=https");
+        assert_eq!(proto_spec(true), "=http,https");
     }
 }

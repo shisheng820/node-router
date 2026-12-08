@@ -268,15 +268,20 @@ pub fn load_cached_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
     let detail = last_err
         .map(|e| format!(": {e}"))
         .unwrap_or_else(String::new);
-    Err(io::Error::other(format!(
-        "LTS selection requires node-releases.json; run `node-router refresh`{detail}"
-    )))
+    let mut msg =
+        format!("LTS selection requires node-releases.json; run `node-router refresh`{detail}");
+    if is_legacy_vfox_cache(root) {
+        msg.push_str("\nhint: ");
+        msg.push_str(&legacy_vfox_hint(root));
+    }
+    Err(io::Error::other(msg))
 }
 
 pub fn fetch_and_cache_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
+    let allow_http = install::allow_insecure_http();
     let mirror = install::mirror_url()?;
     let url = format!("{mirror}/index.json");
-    let data = install::fetch_bytes(&url, 30)?;
+    let data = install::fetch_bytes(&url, 30, allow_http)?;
     let releases: Vec<ReleaseEntry> = serde_json::from_slice(&data)
         .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
 
@@ -338,6 +343,31 @@ fn find_matching_remote(request: &Request, releases: &[ReleaseEntry]) -> Option<
         .max()
 }
 
+/// Detect if `root` points to a legacy vfox cache directory (has `nodejs\v-*`
+/// but no self-contained `versions\` directory) so we can show an actionable
+/// migration hint instead of a generic "not installed" error.
+pub fn is_legacy_vfox_cache(root: &Path) -> bool {
+    if root.join("versions").exists() {
+        return false;
+    }
+    let nodejs_dir = root.join("nodejs");
+    fs::read_dir(nodejs_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("v-"))
+        })
+    })
+}
+
+pub fn legacy_vfox_hint(root: &Path) -> String {
+    format!(
+        "{} looks like a legacy vfox cache (nodejs\\v-*). node-router v0.2+ is self-contained and stores SDKs under <root>\\versions\\v<version>; unset NODE_ROUTE_ROOT (or point it to your NodeRouter data root) and run `node-router install <version>` or migrate your existing SDK",
+        root.display()
+    )
+}
+
 pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<ResolvedSdk>> {
     let request = parse_request(input)?;
     let releases = if matches!(request, Request::Lts(_)) {
@@ -397,9 +427,14 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
 
     if !auto {
         let trimmed = input.trim();
-        return Err(io::Error::other(format!(
+        let mut msg = format!(
             "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
-        )));
+        );
+        if is_legacy_vfox_cache(root) {
+            msg.push_str("\nhint: ");
+            msg.push_str(&legacy_vfox_hint(root));
+        }
+        return Err(io::Error::other(msg));
     }
 
     let remote_releases = match fetched_online {
@@ -553,6 +588,20 @@ mod tests {
                 Version::parse("22.22.2").unwrap(),
             ]
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_legacy_vfox_cache_layout() {
+        let base = env::temp_dir().join(format!("node-router-test-vfox-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("nodejs").join("v-22.22.2")).unwrap();
+        assert!(is_legacy_vfox_cache(&base));
+
+        // Once `versions` exists, it is no longer treated as a legacy-only cache
+        fs::create_dir_all(base.join("versions")).unwrap();
+        assert!(!is_legacy_vfox_cache(&base));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -44,8 +44,9 @@ npm --version
 | `node-router list` | 列出已安装版本，并标记当前目录生效版本（`active`）与默认版本（`default`）（别名 `ls`） |
 | `node-router default [<spec>]` | 查看或设置默认版本规格（支持精确版本、范围、`lts/*` 等，保存在 `<root>\default`） |
 | `node-router current` | 显示当前目录解析到的版本、来源与 `node.exe` 路径 |
+| `node-router doctor` | 诊断数据目录、旧版 vfox 变量残留、已安装版本、默认版本、`PATH` 优先级与 Corepack 回退 |
 | `node-router refresh` | 刷新缓存的 `node-releases.json`（用于离线 LTS 解析） |
-| `node-router setup [<bin-dir>]` | 在指定目录（默认当前 exe 目录）创建/更新全部硬链接 shim |
+| `node-router setup [--force] [<bin-dir>]` | 在指定目录（默认当前 exe 目录）创建/更新全部硬链接 shim；默认拒绝覆盖非本工具文件（加 `--force` 强制覆盖），运行中被占用的 shim 会自动改名热替换 |
 
 ## 选版规则与窗口隔离
 
@@ -69,7 +70,9 @@ $env:NODE_ROUTE_AUTO_INSTALL = '1'
 
 自动安装日志与进度全部输出到 `stderr`（同时隔离 `stdin`），不会污染被调用命令的标准输出管道；安装完成后会顺便更新缓存的 `<root>\node-releases.json`。
 
-如需使用国内镜像或内网源，设置 `NODE_ROUTE_MIRROR`（默认 `https://nodejs.org/dist`），会同时作用于 `index.json`、`SHASUMS256.txt` 和安装包下载。
+如需使用国内镜像或内网源，设置 `NODE_ROUTE_MIRROR`（默认 `https://nodejs.org/dist`，默认仅允许 `https://`）。为避免镜像源同时篡改压缩包与校验清单，下载 `.zip` 走镜像时，默认仍从官方 `https://nodejs.org/dist` 拉取 `SHASUMS256.txt` 进行 SHA-256 校验；仅在无法直连官方源的纯内网环境中，可显式设置 `NODE_ROUTE_SHASUM_FROM_MIRROR=1` 从镜像拉取校验清单（或设置 `NODE_ROUTE_ALLOW_INSECURE_HTTP=1` 放行内网明文 HTTP）。
+
+从 v0.1（vfox 上游）升级时，若旧终端或系统仍残留指向 `.vfox\cache` 的 `NODE_ROUTE_ROOT`，`node-router` 与 `node-router doctor` 会主动给出迁移提示。
 
 ## 包管理器与 Corepack
 
