@@ -70,7 +70,12 @@ pub fn parse_request(input: &str) -> io::Result<Request> {
     if trimmed.eq_ignore_ascii_case("node") || trimmed.eq_ignore_ascii_case("latest") {
         return Ok(Request::Latest);
     }
-    if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("lts/") {
+    if trimmed.len() > 4
+        && trimmed
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"lts/"))
+    {
         let rest = &trimmed[4..];
         if rest == "*" {
             return Ok(Request::Lts(LtsTarget::Any));
@@ -277,7 +282,10 @@ pub fn load_cached_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
     Err(io::Error::other(msg))
 }
 
-pub fn fetch_and_cache_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
+pub fn fetch_and_cache_releases(
+    root: &Path,
+    require_cache_write: bool,
+) -> io::Result<Vec<ReleaseEntry>> {
     let allow_http = install::allow_insecure_http();
     let mirror = install::mirror_url()?;
     let url = format!("{mirror}/index.json");
@@ -285,13 +293,24 @@ pub fn fetch_and_cache_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
     let releases: Vec<ReleaseEntry> = serde_json::from_slice(&data)
         .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
 
-    // Best-effort atomic cache update in root\node-releases.json
-    if fs::create_dir_all(root).is_ok() {
+    let target = root.join("node-releases.json");
+    let write_res = (|| -> io::Result<()> {
+        fs::create_dir_all(root)?;
         let tmp = root.join(format!(".node-releases.{}.tmp", process::id()));
-        let target = root.join("node-releases.json");
-        if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &target).is_err() {
+        fs::write(&tmp, &data)?;
+        if let Err(err) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
+        Ok(())
+    })();
+    if let Err(err) = write_res
+        && require_cache_write
+    {
+        return Err(io::Error::other(format!(
+            "failed to write {}: {err}",
+            target.display()
+        )));
     }
     Ok(releases)
 }
@@ -386,7 +405,7 @@ pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<Res
 
 pub fn resolve_remote(root: &Path, input: &str) -> io::Result<Version> {
     let request = parse_request(input)?;
-    let releases = fetch_and_cache_releases(root)?;
+    let releases = fetch_and_cache_releases(root, false)?;
     find_matching_remote(&request, &releases).ok_or_else(|| {
         io::Error::other(format!(
             "no downloadable Windows ({}) Node.js release matches {input:?}",
@@ -406,7 +425,7 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
         match load_cached_releases(root) {
             Ok(releases) => releases,
             Err(_) if auto => {
-                let fresh = fetch_and_cache_releases(root)?;
+                let fresh = fetch_and_cache_releases(root, false)?;
                 fetched_online = Some(fresh);
                 Vec::new()
             }
@@ -439,7 +458,7 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
 
     let remote_releases = match fetched_online {
         Some(r) => r,
-        None => fetch_and_cache_releases(root)?,
+        None => fetch_and_cache_releases(root, false)?,
     };
     let selected = find_matching_remote(&request, &remote_releases).ok_or_else(|| {
         io::Error::other(format!(
@@ -496,6 +515,9 @@ mod tests {
         assert!(parse_request("lts/jod bad").is_err());
         assert!(parse_request("../bad").is_err());
         assert!(parse_request("   ").is_err());
+        // Multi-byte UTF-8 input must return Err instead of panicking on slice boundary
+        assert!(parse_request("中文").is_err());
+        assert!(parse_request("中文版本").is_err());
     }
 
     #[test]

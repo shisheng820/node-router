@@ -62,33 +62,67 @@ pub fn validate_mirror_url(raw: &str, allow_http: bool) -> io::Result<String> {
             )));
         }
     }
-    if rest.contains('?') || rest.contains('#') {
+    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
         return Err(io::Error::other(
-            "NODE_ROUTE_MIRROR must not contain query (?) or fragment (#)",
+            "NODE_ROUTE_MIRROR must not contain query (?), fragment (#), or backslash (\\)",
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    let (authority, path_suffix) = match rest.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (rest, None),
+    };
     if authority.contains('@') {
         return Err(io::Error::other(
             "NODE_ROUTE_MIRROR must not embed userinfo credentials (user:pass@)",
         ));
     }
-    let host = if authority.starts_with('[') {
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
         // IPv6 literal, e.g. [::1] or [::1]:8080
-        match authority.find(']') {
-            Some(end) if end > 1 => &authority[1..end],
-            _ => "",
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err(io::Error::other(
+                "NODE_ROUTE_MIRROR has an unclosed IPv6 host bracket",
+            ));
+        };
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p) = after_close.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(io::Error::other(
+                "NODE_ROUTE_MIRROR has invalid characters after IPv6 host",
+            ));
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return Err(io::Error::other(
+                "NODE_ROUTE_MIRROR has an invalid host:port authority",
+            ));
         }
+        (h, Some(p))
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     };
     if host.is_empty() {
         return Err(io::Error::other(
             "NODE_ROUTE_MIRROR must include a non-empty host",
         ));
     }
-    let normalized_rest = rest.trim_end_matches('/');
-    Ok(format!("{scheme_lower}://{normalized_rest}"))
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str.parse().map_err(|_| {
+            io::Error::other(format!("NODE_ROUTE_MIRROR has invalid port {port_str:?}"))
+        })?;
+        if port == 0 {
+            return Err(io::Error::other("NODE_ROUTE_MIRROR port must be 1..=65535"));
+        }
+    }
+    let authority_lower = authority.to_ascii_lowercase();
+    let trimmed_path = path_suffix.map(|p| p.trim_end_matches('/')).unwrap_or("");
+    if trimmed_path.is_empty() {
+        Ok(format!("{scheme_lower}://{authority_lower}"))
+    } else {
+        Ok(format!("{scheme_lower}://{authority_lower}/{trimmed_path}"))
+    }
 }
 
 pub fn mirror_url() -> io::Result<String> {
@@ -131,6 +165,7 @@ pub fn fetch_bytes(url: &str, max_time_secs: u32, allow_http: bool) -> io::Resul
     let output = Command::new(&curl)
         .args([
             "-q",
+            "-g",
             "-fsSL",
             "--proto",
             proto,
@@ -169,6 +204,7 @@ fn download_file(url: &str, dest: &Path, allow_http: bool) -> io::Result<()> {
     let status = Command::new(&curl)
         .args([
             "-q",
+            "-g",
             "-fSL",
             "--proto",
             proto,
@@ -219,6 +255,8 @@ fn extract_zip(zip_path: &Path, dest_dir: &Path) -> io::Result<()> {
 }
 
 pub fn parse_shasum(text: &str, filename: &str) -> io::Result<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut matched: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -233,17 +271,29 @@ pub fn parse_shasum(text: &str, filename: &str) -> io::Result<String> {
         };
         let name = name.strip_prefix('*').unwrap_or(name);
         if name == filename {
+            if parts.next().is_some() {
+                return Err(io::Error::other(format!(
+                    "malformed line for {filename} in SHASUMS256.txt"
+                )));
+            }
             if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(io::Error::other(format!(
                     "invalid SHA-256 hash for {filename} in SHASUMS256.txt"
                 )));
             }
-            return Ok(hash.to_ascii_lowercase());
+            let lower = hash.to_ascii_lowercase();
+            if let Some(prev) = &matched {
+                if *prev != lower {
+                    return Err(io::Error::other(format!(
+                        "conflicting duplicate SHA-256 entries for {filename} in SHASUMS256.txt"
+                    )));
+                }
+            } else {
+                matched = Some(lower);
+            }
         }
     }
-    Err(io::Error::other(format!(
-        "{filename} not found in SHASUMS256.txt"
-    )))
+    matched.ok_or_else(|| io::Error::other(format!("{filename} not found in SHASUMS256.txt")))
 }
 
 struct TempDirGuard(PathBuf);
@@ -386,9 +436,9 @@ mod tests {
 
     #[test]
     fn parses_shasums_file() {
-        let sample = "\
-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  node-v22.22.2-win-x64.zip
-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *node-v22.22.2-win-arm64.zip
+        let sample = "\u{feff}\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  node-v22.22.2-win-x64.zip\r\n\
+FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210 *node-v22.22.2-win-arm64.zip\r\n\
 ";
         assert_eq!(
             parse_shasum(sample, "node-v22.22.2-win-x64.zip").unwrap(),
@@ -399,6 +449,16 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *node-v22.22.2-
             "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         );
         assert!(parse_shasum(sample, "missing.zip").is_err());
+
+        // Reject trailing tokens
+        let trailing = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  node-v22.22.2-win-x64.zip  extra\n";
+        assert!(parse_shasum(trailing, "node-v22.22.2-win-x64.zip").is_err());
+
+        // Reject conflicting duplicate entries
+        let dup_conflict = "\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  node-v22.22.2-win-x64.zip\n\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  node-v22.22.2-win-x64.zip\n";
+        assert!(parse_shasum(dup_conflict, "node-v22.22.2-win-x64.zip").is_err());
     }
 
     #[test]
@@ -408,10 +468,10 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *node-v22.22.2-
             validate_mirror_url("https://npmmirror.com/mirrors/node/", false).unwrap(),
             "https://npmmirror.com/mirrors/node"
         );
-        // Case-insensitive scheme normalized to lowercase
+        // Case-insensitive scheme and host normalized to lowercase
         assert_eq!(
-            validate_mirror_url("HTTPS://nodejs.org/dist/", false).unwrap(),
-            "https://nodejs.org/dist"
+            validate_mirror_url("HTTPS://NODEJS.ORG/dist/", false).unwrap(),
+            DEFAULT_MIRROR
         );
         assert_eq!(
             validate_mirror_url("HTTP://127.0.0.1:8080/", true).unwrap(),
@@ -424,13 +484,19 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *node-v22.22.2-
         // Plain HTTP rejected unless opted in
         assert!(validate_mirror_url("http://127.0.0.1:8080", false).is_err());
         assert!(validate_mirror_url("HTTP://127.0.0.1:8080", false).is_err());
-        // Reject non-http(s), empty host, query, fragment, whitespace, and credentials
+        // Reject non-http(s), empty host, bad ports, IPv6 junk, backslash, query, fragment, whitespace, and credentials
         for bad in [
             "file:///C:/temp",
             "https://",
             "https:///dist",
             "https://:8080/dist",
+            "https://nodejs.org:0/dist",
+            "https://nodejs.org:notaport/dist",
+            "https://nodejs.org:99999/dist",
             "https://[]/dist",
+            "https://[::1/dist",
+            "https://[::1]garbage/dist",
+            "https://nodejs.org\\dist",
             "https://nodejs.org/dist?token=abc",
             "https://nodejs.org/dist#frag",
             "https://user:secret@nodejs.org/dist",

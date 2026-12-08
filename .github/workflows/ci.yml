@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  msrv:
+    name: MSRV (Rust 1.89)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.89
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Check MSRV compilation
+        run: cargo check --all-targets --locked
+
   windows:
     name: Windows (x64)
     runs-on: windows-latest

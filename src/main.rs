@@ -48,8 +48,8 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn is_node_router_binary(path: &Path) -> io::Result<bool> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > MAX_ROUTER_BINARY_BYTES {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ROUTER_BINARY_BYTES {
         return Ok(false);
     }
     let bytes = fs::read(path)?;
@@ -84,11 +84,21 @@ fn cleanup_stale_backups(bin_dir: &Path) -> usize {
     cleaned
 }
 
-/// Remove an existing executable, or on Windows `PermissionDenied` (file busy /
+/// Remove an existing file/symlink, or on Windows `PermissionDenied` (file busy /
 /// currently executing), rename it aside so the new binary/hardlink can be put
 /// in place without killing running processes.
 fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
-    if target.is_dir() {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(io::Error::other(format!(
+                "failed to inspect {}: {err}",
+                target.display()
+            )));
+        }
+    };
+    if meta.is_dir() {
         return Err(io::Error::other(format!(
             "refusing to replace directory {}",
             target.display()
@@ -110,7 +120,7 @@ fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
                     format!(".{file_name}.old.{pid}.{attempt}")
                 };
                 let aside = target.with_file_name(suffix);
-                if aside.exists() {
+                if fs::symlink_metadata(&aside).is_ok() {
                     let _ = fs::remove_file(&aside);
                 }
                 if fs::rename(target, &aside).is_ok() {
@@ -139,17 +149,34 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
         .is_some_and(|(a, b)| a == b);
 
     // Pre-flight check across ALL targets before mutating anything:
-    // - Never replace a directory (even under --force)
-    // - Without --force, refuse to overwrite non-node-router files
+    // - Use symlink_metadata so dangling symlinks cannot bypass checks
+    // - Never replace a directory or directory symlink/junction (even under --force)
+    // - Without --force, refuse to overwrite symlinks or non-node-router files
     let check_target = |target: &Path| -> io::Result<()> {
-        if !target.exists() {
-            return Ok(());
-        }
-        if target.is_dir() {
+        let meta = match fs::symlink_metadata(target) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "failed to inspect {}: {err}",
+                    target.display()
+                )));
+            }
+        };
+        if meta.is_dir() {
             return Err(io::Error::other(format!(
                 "refusing to replace directory {}",
                 target.display()
             )));
+        }
+        if meta.file_type().is_symlink() {
+            if !force {
+                return Err(io::Error::other(format!(
+                    "refusing to overwrite existing symlink {}; pass --force to overwrite",
+                    target.display()
+                )));
+            }
+            return Ok(());
         }
         if !force && !is_node_router_binary(target)? {
             return Err(io::Error::other(format!(
@@ -172,7 +199,7 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
     };
 
     if !same_master {
-        if master.exists() && remove_or_rename_aside(&master)? {
+        if remove_or_rename_aside(&master)? {
             report.renamed_busy += 1;
         }
         fs::copy(master_src, &master).map_err(|err| {
@@ -182,7 +209,7 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
 
     for name in SHIM_NAMES {
         let target = bin_dir.join(format!("{name}.exe"));
-        if target.exists() && remove_or_rename_aside(&target)? {
+        if remove_or_rename_aside(&target)? {
             report.renamed_busy += 1;
         }
         if fs::hard_link(&master, &target).is_ok() {
@@ -337,10 +364,15 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         Ok(releases) => {
             println!("[OK]   LTS index   : {} releases cached", releases.len());
         }
-        Err(_) => {
-            println!(
-                "[WARN] LTS index   : node-releases.json not cached (offline `lts/*` unavailable)"
-            );
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("requires node-releases.json") {
+                println!(
+                    "[WARN] LTS index   : node-releases.json not cached (offline `lts/*` unavailable)"
+                );
+            } else {
+                println!("[WARN] LTS index   : {msg}");
+            }
             println!("       Hint        : run `node-router refresh`");
             warnings += 1;
         }
@@ -385,11 +417,14 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
 
     // 7. Standalone Corepack fallback check (informational)
     let managed_cp = root.join("corepack").join("dist").join("pnpm.js");
-    if let Some(raw) = env::var_os("NODE_ROUTE_COREPACK_DIST")
-        && !raw.is_empty()
-    {
-        let p = PathBuf::from(&raw);
-        if p.is_absolute() && p.join("pnpm.js").is_file() {
+    if let Some(p) = configured_corepack_dist() {
+        if !p.is_absolute() {
+            println!(
+                "[WARN] Corepack    : NODE_ROUTE_COREPACK_DIST={} must be an absolute path",
+                p.display()
+            );
+            warnings += 1;
+        } else if p.join("pnpm.js").is_file() {
             println!(
                 "[OK]   Corepack    : standalone fallback at {}",
                 p.display()
@@ -550,6 +585,16 @@ fn prepend_path(sdk: &Path, existing: Option<&OsStr>) -> OsString {
     OsString::from(sdk)
 }
 
+fn configured_corepack_dist() -> Option<PathBuf> {
+    let raw = env::var("NODE_ROUTE_COREPACK_DIST").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 fn resolve_corepack_script(sdk: &Path, root: &Path, entry: &str) -> io::Result<PathBuf> {
     let script_name = format!("{entry}.js");
     let bundled = sdk
@@ -561,10 +606,7 @@ fn resolve_corepack_script(sdk: &Path, root: &Path, entry: &str) -> io::Result<P
         return Ok(bundled);
     }
 
-    if let Some(raw) = env::var_os("NODE_ROUTE_COREPACK_DIST")
-        && !raw.is_empty()
-    {
-        let fallback = PathBuf::from(&raw);
+    if let Some(fallback) = configured_corepack_dist() {
         if !fallback.is_absolute() {
             return Err(io::Error::other(
                 "NODE_ROUTE_COREPACK_DIST must be an absolute path",
@@ -607,6 +649,16 @@ fn write_default_file(root: &Path, spec: &str) -> io::Result<()> {
         .map_err(|err| io::Error::other(format!("failed to write {}: {err}", path.display())))
 }
 
+fn ensure_no_extra_args(mut args: impl Iterator<Item = OsString>, usage: &str) -> io::Result<()> {
+    if let Some(extra) = args.next() {
+        return Err(io::Error::other(format!(
+            "unexpected argument {:?}; usage: {usage} (quote version ranges containing spaces)",
+            extra.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
 fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let sub = args
         .next()
@@ -619,12 +671,21 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             Ok(0)
         }
         "-V" | "--version" | "version" => {
+            ensure_no_extra_args(args, "node-router --version")?;
             println!("node-router {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         "install" | "i" => {
             let spec = match args.next() {
-                Some(arg) => arg.to_string_lossy().trim().to_owned(),
+                Some(arg) => {
+                    let s = arg.to_string_lossy();
+                    if s == "-h" || s == "--help" {
+                        println!("Usage: node-router install [<spec>]");
+                        return Ok(0);
+                    }
+                    ensure_no_extra_args(args, "node-router install [<spec>]")?;
+                    s.trim().to_owned()
+                }
                 None => {
                     let cwd = env::current_dir()?;
                     find_project_version(&cwd)?
@@ -653,6 +714,11 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                 .next()
                 .ok_or_else(|| io::Error::other("usage: node-router uninstall <exact-version>"))?;
             let raw_str = raw.to_string_lossy();
+            if raw_str == "-h" || raw_str == "--help" {
+                println!("Usage: node-router uninstall <exact-version>");
+                return Ok(0);
+            }
+            ensure_no_extra_args(args, "node-router uninstall <exact-version>")?;
             let version = Version::parse(&raw_str).map_err(io::Error::other)?;
             install::uninstall_version(root, &version)?;
             println!("Uninstalled Node.js v{version}");
@@ -670,6 +736,16 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             Ok(0)
         }
         "list" | "ls" => {
+            if let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router list");
+                    return Ok(0);
+                }
+                return Err(io::Error::other(format!(
+                    "unexpected argument {s:?}; usage: node-router list"
+                )));
+            }
             let installed = resolve::list_installed(root)?;
             if installed.is_empty() {
                 println!(
@@ -719,7 +795,13 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
         }
         "default" => {
             if let Some(arg) = args.next() {
-                let spec = arg.to_string_lossy().trim().to_owned();
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router default [<spec>]");
+                    return Ok(0);
+                }
+                ensure_no_extra_args(args, "node-router default [<spec>]")?;
+                let spec = s.trim().to_owned();
                 resolve::parse_request(&spec)?;
                 write_default_file(root, &spec)?;
                 match resolve::resolve_installed_only(root, &spec) {
@@ -749,6 +831,16 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             Ok(0)
         }
         "current" => {
+            if let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router current");
+                    return Ok(0);
+                }
+                return Err(io::Error::other(format!(
+                    "unexpected argument {s:?}; usage: node-router current"
+                )));
+            }
             let cwd = env::current_dir()?;
             let selection = select_version(&cwd, root)?;
             let resolved = resolve::resolve_installed_only(root, &selection.spec)?;
@@ -767,7 +859,17 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             Ok(0)
         }
         "refresh" => {
-            let releases = resolve::fetch_and_cache_releases(root)?;
+            if let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router refresh");
+                    return Ok(0);
+                }
+                return Err(io::Error::other(format!(
+                    "unexpected argument {s:?}; usage: node-router refresh"
+                )));
+            }
+            let releases = resolve::fetch_and_cache_releases(root, true)?;
             let latest_lts = releases
                 .iter()
                 .find(|r| r.lts_name().is_some())
@@ -780,7 +882,19 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             );
             Ok(0)
         }
-        "doctor" => run_doctor(root),
+        "doctor" => {
+            if let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router doctor");
+                    return Ok(0);
+                }
+                return Err(io::Error::other(format!(
+                    "unexpected argument {s:?}; usage: node-router doctor"
+                )));
+            }
+            run_doctor(root)
+        }
         "setup" => {
             let exe = env::current_exe()?;
             let mut force = false;
@@ -844,8 +958,8 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             if resolve::is_legacy_vfox_cache(root) {
                 eprintln!("node-router: warning: {}", resolve::legacy_vfox_hint(root));
             } else {
-                match read_default_selection(root)? {
-                    Some(def) => {
+                match read_default_selection(root) {
+                    Ok(Some(def)) => {
                         if resolve::resolve_installed_only(root, &def.spec)
                             .ok()
                             .flatten()
@@ -857,10 +971,13 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
                             );
                         }
                     }
-                    None => {
+                    Ok(None) => {
                         eprintln!(
                             "node-router: note: no default Node.js configured yet; run `node-router install lts/*`"
                         );
+                    }
+                    Err(err) => {
+                        eprintln!("node-router: warning: invalid default configuration: {err}");
                     }
                 }
             }
@@ -945,7 +1062,12 @@ fn run_shim(root: &Path, entry: &str, mut args: impl Iterator<Item = OsString>) 
             cmd.arg(script);
             cmd
         }
-        _ => Command::new(&node),
+        "node" => Command::new(&node),
+        other => {
+            return Err(io::Error::other(format!(
+                "unrecognized shim name {other:?}; rename to node-router.exe for CLI commands or run `node-router setup`"
+            )));
+        }
     };
 
     let path = prepend_path(sdk, env::var_os("PATH").as_deref());
@@ -978,7 +1100,7 @@ fn run() -> io::Result<i32> {
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
     let entry = detect_entry(&argv0);
-    if entry == "node-router" {
+    if entry == "node-router" || entry.starts_with("node-router-") {
         run_cli(&root, args)
     } else {
         run_shim(&root, &entry, args)
