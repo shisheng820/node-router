@@ -82,6 +82,50 @@ function Get-ExpectedSha256 {
     throw "$FileName not found in SHA256SUMS.txt"
 }
 
+function Find-FirstNodeInPath {
+    param(
+        [string]$PathValue,
+        [string]$PathExtValue
+    )
+    $rawExts = if ([string]::IsNullOrWhiteSpace($PathExtValue)) {
+        '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
+    } else {
+        $PathExtValue
+    }
+    $exts = @($rawExts -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\.[^/\\:]+$' })
+    foreach ($dir in ($PathValue -split ';')) {
+        $cleanDir = [Environment]::ExpandEnvironmentVariables($dir.Trim().Trim('"'))
+        if ([string]::IsNullOrWhiteSpace($cleanDir)) { continue }
+        foreach ($ext in $exts) {
+            $candidate = Join-Path $cleanDir "node$ext"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+            }
+        }
+    }
+    return $null
+}
+
+function Test-PersistedPathPrecedence {
+    param([string]$BinDir)
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $persistedPath = (@($machinePath, $userPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ';'
+    $persistedPathExt = [Environment]::GetEnvironmentVariable('PATHEXT', 'User')
+    if ([string]::IsNullOrWhiteSpace($persistedPathExt)) {
+        $persistedPathExt = [Environment]::GetEnvironmentVariable('PATHEXT', 'Machine')
+    }
+
+    $first = Find-FirstNodeInPath -PathValue $persistedPath -PathExtValue $persistedPathExt
+    if (-not $first) { return }
+    $expectedDir = $BinDir.TrimEnd('\', '/')
+    $actualDir = ([System.IO.Path]::GetDirectoryName($first)).TrimEnd('\', '/')
+    if ($actualDir -ine $expectedDir) {
+        Write-Warning "In new terminals, '$first' will take precedence over '$BinDir\node.exe' (Windows merges Machine PATH before User PATH)."
+        Write-Warning "Remove or reorder the conflicting system Node.js entry in Machine PATH, then verify with 'node-router doctor' in a new terminal."
+    }
+}
+
 function Add-ToUserPath {
     param([string]$Directory)
     $norm = $Directory.TrimEnd('\', '/')
@@ -161,6 +205,7 @@ try {
 
     if (-not $NoPath) {
         Add-ToUserPath -Directory $BinDir
+        Test-PersistedPathPrecedence -BinDir $BinDir
     }
 
     Write-Host ""

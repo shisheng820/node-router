@@ -138,33 +138,67 @@ jobs:
             Write-Host "Skipping Scoop manifest update for prerelease $tag"
             exit 0
           }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unexpected release version format for Scoop manifest: $ver"
+          }
+          $targetSemver = [version]$ver
           $x64Zip = "node-router-$tag-windows-x64.zip"
           $arm64Zip = "node-router-$tag-windows-arm64.zip"
           $x64Hash = (Get-FileHash -Algorithm SHA256 "release-assets\$x64Zip").Hash.ToLowerInvariant()
           $arm64Hash = (Get-FileHash -Algorithm SHA256 "release-assets\$arm64Zip").Hash.ToLowerInvariant()
-
-          $manifestPath = 'bucket\node-router.json'
-          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
           $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
-          $manifest.version = $ver
-          $manifest.architecture.'64bit'.url = "$baseUrl/$x64Zip"
-          $manifest.architecture.'64bit'.hash = $x64Hash
-          $manifest.architecture.arm64.url = "$baseUrl/$arm64Zip"
-          $manifest.architecture.arm64.hash = $arm64Hash
-
-          $json = ($manifest | ConvertTo-Json -Depth 10) + "`n"
-          [System.IO.File]::WriteAllText(
-            (Resolve-Path $manifestPath).Path,
-            $json,
-            [System.Text.UTF8Encoding]::new($false)
-          )
+          $manifestPath = 'bucket\node-router.json'
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add bucket/node-router.json
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
+
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            git fetch origin main
+            if ($LASTEXITCODE -ne 0) { throw "git fetch origin main failed" }
+            git reset --hard origin/main
+            if ($LASTEXITCODE -ne 0) { throw "git reset --hard origin/main failed" }
+
+            $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+            if ($manifest.version -match '^\d+\.\d+\.\d+$') {
+              $currentSemver = [version]$manifest.version
+              if ($targetSemver -lt $currentSemver) {
+                Write-Host "Skipping Scoop manifest update: current manifest ($($manifest.version)) is newer than $ver"
+                exit 0
+              }
+            }
+
+            $manifest.version = $ver
+            $manifest.architecture.'64bit'.url = "$baseUrl/$x64Zip"
+            $manifest.architecture.'64bit'.hash = $x64Hash
+            $manifest.architecture.arm64.url = "$baseUrl/$arm64Zip"
+            $manifest.architecture.arm64.hash = $arm64Hash
+
+            $json = ($manifest | ConvertTo-Json -Depth 10) + "`n"
+            [System.IO.File]::WriteAllText(
+              (Resolve-Path $manifestPath).Path,
+              $json,
+              [System.Text.UTF8Encoding]::new($false)
+            )
+
+            git add bucket/node-router.json
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Scoop manifest already up to date for $ver"
+              exit 0
+            }
+
             git commit -m "chore(scoop): update node-router to $ver"
-            git pull --rebase origin main
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
             git push origin HEAD:main
+            $pushExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($pushExit -eq 0) {
+              exit 0
+            }
+            Write-Host "Push raced with another update (attempt $attempt/5); retrying with fresh origin/main..."
+            Start-Sleep -Seconds 2
           }
+          throw "Failed to push Scoop manifest update after 5 attempts"

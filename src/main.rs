@@ -635,14 +635,7 @@ fn find_project_version(dir: &Path) -> io::Result<Option<VersionSelection>> {
                         source: path.display().to_string(),
                     }));
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     return Err(io::Error::other(format!(
                         "failed to read {}: {err}",
@@ -1321,6 +1314,16 @@ mod tests {
         fs::write(child.join(".nvmrc"), "24\n").unwrap();
         let found = find_project_version(&child).unwrap().unwrap();
         assert_eq!(found.spec, "24");
+
+        // Unreadable .node-version (e.g. PermissionDenied on Windows) must fail with path context
+        // instead of silently falling back to .nvmrc or parent versions.
+        let blocked = child.join(".node-version");
+        fs::create_dir(&blocked).unwrap();
+        let err = find_project_version(&child).unwrap_err();
+        assert!(
+            err.to_string().contains(&blocked.display().to_string()),
+            "{err}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
