@@ -1,39 +1,39 @@
 {
-    "version": "0.2.0",
-    "description": "Self-contained Windows Node.js version manager and single-hop command router",
-    "homepage": "https://github.com/shisheng820/node-router",
-    "license": "MIT",
-    "architecture": {
-        "64bit": {
-            "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-x64.zip",
-            "hash": ""
-        },
-        "arm64": {
-            "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-arm64.zip",
-            "hash": ""
-        }
+  "version": "0.2.0",
+  "description": "Self-contained Windows Node.js version manager and single-hop command router",
+  "homepage": "https://github.com/shisheng820/node-router",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-x64.zip",
+      "hash": "92db27c4b688cf52c327fc77bd8c3e5a56cc0a5375f343d8306b0e23d1a8b838"
     },
-    "post_install": [
-        "& \"$dir\\node-router.exe\" setup \"$dir\\shims\"",
-        "if ($LASTEXITCODE -ne 0) { throw \"node-router setup failed with exit code $LASTEXITCODE\" }"
-    ],
-    "env_add_path": "shims",
-    "notes": [
-        "Run 'node-router install lts/*' to install your first Node.js version.",
-        "Run 'node-router doctor' to verify PATH order (ensure current\\shims precedes other Node.js installations)."
-    ],
-    "checkver": "github",
-    "autoupdate": {
-        "architecture": {
-            "64bit": {
-                "url": "https://github.com/shisheng820/node-router/releases/download/v$version/node-router-v$version-windows-x64.zip"
-            },
-            "arm64": {
-                "url": "https://github.com/shisheng820/node-router/releases/download/v$version/node-router-v$version-windows-arm64.zip"
-            }
-        },
-        "hash": {
-            "url": "$baseurl/SHA256SUMS.txt"
-        }
+    "arm64": {
+      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-arm64.zip",
+      "hash": "e445a6967c5c23f87b6c3abb47c065ebe403bf3ef39de6c0aabdcbef94989d3a"
     }
+  },
+  "post_install": [
+    "& \"$dir\\node-router.exe\" setup \"$dir\\shims\"",
+    "if ($LASTEXITCODE -ne 0) { throw \"node-router setup failed with exit code $LASTEXITCODE\" }"
+  ],
+  "env_add_path": "shims",
+  "notes": [
+    "Run 'node-router install lts/*' to install your first Node.js version.",
+    "Run 'node-router doctor' to verify PATH order (ensure current\\shims precedes other Node.js installations)."
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/shisheng820/node-router/releases/download/v$version/node-router-v$version-windows-x64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/shisheng820/node-router/releases/download/v$version/node-router-v$version-windows-arm64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
 }
