@@ -558,6 +558,22 @@ impl Range {
         Ok(Self { sets })
     }
 
+    /// Only a parsed single equality has one unambiguous on-disk target.
+    pub fn exact_version(&self) -> Option<&Version> {
+        if let [set] = self.sets.as_slice()
+            && let [
+                Comparator {
+                    op: CompOp::Exact,
+                    version,
+                },
+            ] = set.0.as_slice()
+        {
+            Some(version)
+        } else {
+            None
+        }
+    }
+
     pub fn satisfies(&self, version: &Version) -> bool {
         self.sets.iter().any(|set| set.satisfies(version))
     }
@@ -609,6 +625,10 @@ fn parse_comparator_set(branch: &str, full: &str) -> Result<ComparatorSet, Strin
 }
 
 fn split_op(token: &str) -> (&str, &str) {
+    // npm spells tilde both `~` and `~>`; consume the longer prefix first.
+    if let Some(rest) = token.strip_prefix("~>") {
+        return ("~", rest);
+    }
     for op in [">=", "<=", ">", "<", "=", "~", "^"] {
         if let Some(rest) = token.strip_prefix(op) {
             return (op, rest);
@@ -752,6 +772,38 @@ mod tests {
                 expected,
                 "semver mismatch for {ver} against {range_str:?}"
             );
+        }
+    }
+
+    #[test]
+    fn npm_tilde_arrow_alias_normalizes_without_relaxing_the_grammar() {
+        for tail in ["22.20.0", "22.20", "22", "22.20.x", "v22.20.0-rc.1", "*"] {
+            let tilde = Range::parse(&format!("~{tail}")).unwrap();
+            for gap in ["", " ", "\t"] {
+                assert_eq!(Range::parse(&format!("~>{gap}{tail}")).unwrap(), tilde);
+            }
+        }
+        let range = Range::parse("~>22.20.0").unwrap();
+        let versions = ["22.20.0", "22.20.1", "22.21.0-rc.1", "22.21.0"];
+        assert_eq!(
+            versions
+                .into_iter()
+                .filter_map(|v| Version::parse(v).ok())
+                .filter(|v| range.satisfies(v))
+                .max(),
+            Some(Version::new(22, 20, 1))
+        );
+        let upper = Version::parse("22.21.0-rc.1").unwrap();
+        assert!(
+            !Range::parse(">=22.21.0-rc.0 ~>22.20.0")
+                .unwrap()
+                .satisfies(&upper)
+        );
+        for bad in [
+            "~>", "~> >", "~ >22", "~>>22", "~>=22", "~>22.x.1", "22 ||", "|| 22", "22.x.1",
+            "x.1.0",
+        ] {
+            assert!(Range::parse(bad).is_err(), "{bad}");
         }
     }
 

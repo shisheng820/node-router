@@ -7,6 +7,8 @@ use std::{
     process::{self, Command, Stdio},
 };
 
+pub(crate) mod health;
+
 pub const DEFAULT_MIRROR: &str = "https://nodejs.org/dist";
 
 #[cfg(target_arch = "aarch64")]
@@ -316,9 +318,9 @@ pub fn sdk_dir(root: &Path, version: &Version) -> PathBuf {
     root.join("versions").join(format!("v{version}"))
 }
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-fn validate_managed_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn validate_managed_directory(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         Ok(())
@@ -350,7 +352,7 @@ pub struct InstallReceipt {
     pub verified_by_official: bool,
 }
 
-fn validate_regular_file(path: &Path, label: &str) -> io::Result<()> {
+pub(crate) fn validate_regular_file(path: &Path, label: &str) -> io::Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             io::Error::new(io::ErrorKind::NotFound, format!("missing {label}"))
@@ -369,6 +371,19 @@ fn validate_regular_file(path: &Path, label: &str) -> io::Result<()> {
 pub fn validate_sdk_dir(dir: &Path) -> io::Result<()> {
     validate_managed_directory(dir)?;
     validate_regular_file(&dir.join("node.exe"), "node.exe")?;
+    let mut parent = dir.to_owned();
+    for component in ["node_modules", "npm", "bin"] {
+        parent.push(component);
+        validate_managed_directory(&parent).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "invalid parent {} for npm-cli.js/npx-cli.js: {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
     validate_regular_file(
         &dir.join("node_modules")
             .join("npm")
@@ -388,6 +403,10 @@ pub fn validate_sdk_dir(dir: &Path) -> io::Result<()> {
 
 pub fn is_valid_sdk_dir(dir: &Path) -> bool {
     validate_sdk_dir(dir).is_ok()
+}
+
+pub(crate) fn has_canonical_leaf_name(dir: &Path) -> io::Result<bool> {
+    Ok(fs::canonicalize(dir)?.file_name() == dir.file_name())
 }
 
 pub fn write_install_receipt(dir: &Path, receipt: &InstallReceipt) -> io::Result<()> {
@@ -446,49 +465,125 @@ fn create_staging(parent: &Path, name: &str) -> io::Result<PathBuf> {
     )))
 }
 
-fn cleanup_stale_install_staging(versions_dir: &Path, version: &Version) -> usize {
-    let prefixes = [format!(".t-v{version}-"), format!(".tmp-v{version}-")];
-    let mut cleaned = 0;
-    let Ok(entries) = fs::read_dir(versions_dir) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !prefixes.iter().any(|p| name.starts_with(p)) {
-            continue;
-        }
-        let path = entry.path();
-        if validate_managed_directory(&path).is_ok() && fs::remove_dir_all(&path).is_ok() {
-            cleaned += 1;
+// Only accept names the current or historic router could have emitted.
+// Split the two trailing fields from the right (SemVer prereleases contain '-').
+fn staging_version(name: &str) -> Option<(Version, bool)> {
+    let (prefix, tail) = [".t-v", ".u-v", ".tmp-v", ".uninstall-v"]
+        .into_iter()
+        .find_map(|p| name.strip_prefix(p).map(|tail| (p, tail)))?;
+    let (rest, counter) = tail.rsplit_once('-')?;
+    let (raw, pid) = rest.rsplit_once('-')?;
+    let pid_value: u32 = pid.parse().ok()?;
+    let n: u128 = counter.parse().ok()?;
+    if pid_value == 0
+        || pid_value.to_string() != pid
+        || n.to_string() != counter
+        || (matches!(prefix, ".t-v" | ".u-v") && n >= 64)
+    {
+        return None;
+    }
+    let version = Version::parse(raw).ok()?;
+    (version.to_string() == raw).then_some((version, matches!(prefix, ".t-v" | ".tmp-v")))
+}
+
+fn staging_candidates(versions: &Path) -> io::Result<Vec<(PathBuf, Version, bool)>> {
+    match validate_managed_directory(versions) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    }
+    let mut paths = Vec::new();
+    for item in fs::read_dir(versions)? {
+        let entry = item?;
+        if let Some((v, install)) = entry.file_name().to_str().and_then(staging_version) {
+            paths.push((entry.path(), v, install));
         }
     }
-    cleaned
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(paths)
+}
+
+fn cleanup_with_retry(path: &Path) -> io::Result<()> {
+    // std::fs::remove_dir_all unlinks descendant symlinks rather than following
+    // them. The managed parent and top-level staging entry must not be links.
+    for delay in [0, 25, 75, 150] {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match validate_managed_directory(path).and_then(|()| fs::remove_dir_all(path)) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Err(e) if delay != 150 && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+// Caller owns the version lock. Never use prefix-only matching for deletion.
+fn cleanup_stale_install_staging(versions_dir: &Path, version: &Version) -> usize {
+    staging_candidates(versions_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, v, install)| *install && v == version && cleanup_with_retry(path).is_ok())
+        .count()
 }
 
 pub fn list_stale_staging_dirs(root: &Path) -> Vec<PathBuf> {
-    let versions_dir = root.join("versions");
-    let Ok(entries) = fs::read_dir(&versions_dir) else {
-        return Vec::new();
-    };
-    let mut stale = Vec::new();
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if name.starts_with(".t-v")
-            || name.starts_with(".tmp-v")
-            || name.starts_with(".u-v")
-            || name.starts_with(".uninstall-v")
-        {
-            stale.push(entry.path());
+    staging_candidates(&root.join("versions"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect()
+}
+
+pub fn garbage_collect(root: &Path, dry_run: bool) -> io::Result<i32> {
+    let mut count = 0;
+    let mut busy = 0;
+    let mut failures = 0;
+    let versions = root.join("versions");
+    let locks = root.join("locks");
+    // A fresh or absent root has nothing to collect. Do not create storage in dry-run.
+    match validate_managed_directory(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    for (path, version, _) in staging_candidates(&versions)? {
+        let result: io::Result<()> = (|| {
+            if dry_run {
+                validate_managed_directory(&path)?;
+                println!("Candidate (not removed): {}", path.display());
+            } else {
+                create_managed_directory(&locks)?;
+                let Some(_lock) =
+                    crate::win::try_open_lock(&locks.join(format!("v{version}.lock")))?
+                else {
+                    busy += 1;
+                    println!("Skipped (active transaction): {}", path.display());
+                    return Ok(());
+                };
+                validate_managed_directory(&versions)?;
+                cleanup_with_retry(&path)?;
+                println!("Cleaned: {}", path.display());
+            }
+            count += 1;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            failures += 1;
+            eprintln!("Could not clean {}: {err}", path.display());
         }
     }
-    stale.sort();
-    stale
+    println!(
+        "{}: {count}; active: {busy}; failed: {failures}",
+        if dry_run { "Candidates" } else { "Cleaned" }
+    );
+    Ok(if failures == 0 { 0 } else { 1 })
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +600,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     let versions_dir = root.join("versions");
     let locks_dir = root.join("locks");
     fs::create_dir_all(root)?;
+    validate_managed_directory(root)?;
     create_managed_directory(&versions_dir)?;
     create_managed_directory(&locks_dir)?;
 
@@ -512,10 +608,16 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
 
     let final_dir = sdk_dir(root, version);
     if is_valid_sdk_dir(&final_dir) {
-        return Ok(InstallResult {
-            dir: final_dir,
-            already_installed: true,
-        });
+        if has_canonical_leaf_name(&final_dir)? {
+            return Ok(InstallResult {
+                dir: final_dir,
+                already_installed: true,
+            });
+        }
+        return Err(io::Error::other(format!(
+            "refusing to use non-canonical SDK directory for v{version} at {}; use `node-router repair {version}` to preserve it and install a clean copy",
+            final_dir.display()
+        )));
     }
     match fs::symlink_metadata(&final_dir) {
         Ok(_) => {
@@ -524,7 +626,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default();
             return Err(io::Error::other(format!(
-                "refusing to replace incomplete Node.js SDK at {}{detail}; move it aside or remove it and retry",
+                "refusing to replace incomplete Node.js SDK at {}{detail}; use `node-router repair {version}` to preserve it and install a clean copy",
                 final_dir.display()
             )));
         }
@@ -535,15 +637,67 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     // Safe to clean any leftover interrupted staging dirs for this version while holding its lock.
     cleanup_stale_install_staging(&versions_dir, version);
 
+    let prepared = prepare_sdk(&versions_dir, version, ChecksumPolicy::Install)?;
+    write_install_receipt(&prepared.dir, &prepared.receipt)?;
+
+    let _state = crate::lock_default_file(root)?;
+
+    crate::win::rename_with_retry(&prepared.dir, &final_dir).map_err(|err| {
+        io::Error::other(format!(
+            "failed to move extracted Node.js v{version} into {}: {err}",
+            final_dir.display()
+        ))
+    })?;
+
+    eprintln!(
+        "node-router: installed Node.js v{version} -> {}",
+        final_dir.display()
+    );
+    Ok(InstallResult {
+        dir: final_dir,
+        already_installed: false,
+    })
+}
+
+enum ChecksumPolicy {
+    Install,
+    Official,
+}
+
+struct PreparedSdk {
+    _staging: TempDirGuard,
+    dir: PathBuf,
+    receipt: InstallReceipt,
+}
+
+fn verify_archive(path: &Path, archive_name: &str, expected_sha: &str) -> io::Result<String> {
+    let actual_sha = sha256::hash_file(path)?;
+    if actual_sha != expected_sha {
+        return Err(io::Error::other(format!(
+            "SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+        )));
+    }
+    Ok(actual_sha)
+}
+
+/// Always verify the exact archive before invoking the system extractor. No SDK process is run.
+fn prepare_sdk(
+    versions_dir: &Path,
+    version: &Version,
+    policy: ChecksumPolicy,
+) -> io::Result<PreparedSdk> {
     let allow_http = allow_insecure_http();
     let mirror = mirror_url()?;
-    let (shasum_base, using_mirror_shasum) = shasum_origin(&mirror);
+    let (shasum_base, using_mirror_shasum) = match policy {
+        ChecksumPolicy::Install => shasum_origin(&mirror),
+        ChecksumPolicy::Official => (DEFAULT_MIRROR.to_owned(), false),
+    };
     let stem = format!("node-v{version}-win-{WIN_ARCH}");
     let archive_name = format!("{stem}.zip");
     let download_base = format!("{mirror}/v{version}");
     let shasum_url = format!("{shasum_base}/v{version}/SHASUMS256.txt");
     // Official nodejs.org checksum fetches are always strictly HTTPS even if HTTP mirror is enabled
-    let shasum_allow_http = using_mirror_shasum && allow_http;
+    let shasum_allow_http = using_mirror_shasum && shasum_base != DEFAULT_MIRROR && allow_http;
 
     if using_mirror_shasum && mirror != DEFAULT_MIRROR {
         eprintln!(
@@ -551,7 +705,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
         );
     }
     let shasums_bytes = fetch_bytes(&shasum_url, 30, shasum_allow_http).map_err(|err| {
-        if !using_mirror_shasum && mirror != DEFAULT_MIRROR {
+        if matches!(policy, ChecksumPolicy::Install) && !using_mirror_shasum && mirror != DEFAULT_MIRROR {
             io::Error::other(format!(
                 "{err} (official checksum verification requires access to {DEFAULT_MIRROR}; for air-gapped mirrors set NODE_ROUTE_SHASUM_FROM_MIRROR=1)"
             ))
@@ -563,7 +717,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
         .map_err(|err| io::Error::other(format!("invalid UTF-8 in SHASUMS256.txt: {err}")))?;
     let expected_sha = parse_shasum(&shasums_text, &archive_name)?;
 
-    let staging = TempDirGuard(create_staging(&versions_dir, &format!(".t-v{version}"))?);
+    let staging = TempDirGuard(create_staging(versions_dir, &format!(".t-v{version}"))?);
 
     let zip_path = staging.0.join(&archive_name);
     eprintln!("node-router: downloading Node.js v{version} ({WIN_ARCH}) from {mirror}...");
@@ -574,12 +728,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     )?;
 
     eprintln!("node-router: verifying SHA-256 against {shasum_base}...");
-    let actual_sha = sha256::hash_file(&zip_path)?;
-    if actual_sha != expected_sha {
-        return Err(io::Error::other(format!(
-            "SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
-        )));
-    }
+    let actual_sha = verify_archive(&zip_path, &archive_name, &expected_sha)?;
 
     eprintln!("node-router: extracting Node.js v{version}...");
     extract_zip(&zip_path, &staging.0)?;
@@ -599,26 +748,38 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
         shasum_origin: shasum_base.clone(),
         verified_by_official: !using_mirror_shasum || shasum_base == DEFAULT_MIRROR,
     };
-    write_install_receipt(&extracted_dir, &receipt)?;
-
-    crate::win::rename_with_retry(&extracted_dir, &final_dir).map_err(|err| {
-        io::Error::other(format!(
-            "failed to move extracted Node.js v{version} into {}: {err}",
-            final_dir.display()
-        ))
-    })?;
-
-    eprintln!(
-        "node-router: installed Node.js v{version} -> {}",
-        final_dir.display()
-    );
-    Ok(InstallResult {
-        dir: final_dir,
-        already_installed: false,
+    Ok(PreparedSdk {
+        _staging: staging,
+        dir: extracted_dir,
+        receipt,
     })
 }
 
-pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
+#[derive(Debug)]
+pub enum Removal {
+    Complete,
+    Pending(PathBuf, io::Error),
+}
+
+#[cfg(test)]
+fn uninstall_version(root: &Path, version: &Version) -> io::Result<(Removal, ())> {
+    uninstall_guarded(root, version, || Ok(()))
+}
+
+pub fn uninstall_guarded<T>(
+    root: &Path,
+    version: &Version,
+    guard: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Removal, T)> {
+    retire_sdk(root, version, guard, cleanup_with_retry)
+}
+
+fn retire_sdk<T>(
+    root: &Path,
+    version: &Version,
+    guard: impl FnOnce() -> io::Result<T>,
+    cleanup_stage: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<(Removal, T)> {
     let versions_dir = root.join("versions");
     let not_installed = || {
         io::Error::new(
@@ -629,13 +790,15 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
             ),
         )
     };
-    validate_managed_directory(&versions_dir).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            not_installed()
-        } else {
-            err
-        }
-    })?;
+    validate_managed_directory(root)
+        .and_then(|()| validate_managed_directory(&versions_dir))
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                not_installed()
+            } else {
+                err
+            }
+        })?;
     let dir = sdk_dir(root, version);
     // Avoid creating a lock file for a non-existent version before checking presence.
     match fs::symlink_metadata(&dir) {
@@ -665,6 +828,11 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
         )));
     }
 
+    // Global lock order: version first, then default.lock (the selection state).
+    // No management path holds the shared state lock while acquiring a version
+    // lock. Keep slow cleanup outside; ordinary shim reads acquire neither.
+    let state = crate::lock_default_file(root)?;
+    let effect = guard()?;
     // Remove the version from the index before any recursive deletion.
     let staging = create_staging(&versions_dir, &format!(".u-v{version}"))?;
     let retired = staging.join("sdk");
@@ -676,18 +844,19 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
         )));
     }
 
+    drop(state);
     let cleanup = if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        fs::remove_dir(&retired).and_then(|()| fs::remove_dir(&staging))
+        fs::remove_dir(&retired).and_then(|()| cleanup_stage(&staging))
     } else {
-        fs::remove_dir_all(&staging)
+        cleanup_stage(&staging)
     };
-    if let Err(err) = cleanup {
-        eprintln!(
-            "node-router: warning: Node.js v{version} is no longer selectable; remove the remaining files at {} after closing processes using them: {err}",
-            staging.display()
-        );
-    }
-    Ok(())
+    Ok((
+        match cleanup {
+            Ok(()) => Removal::Complete,
+            Err(error) => Removal::Pending(staging, error),
+        },
+        effect,
+    ))
 }
 
 #[cfg(test)]
@@ -781,6 +950,130 @@ mod tests {
                 .contains("managed storage")
         );
         assert_eq!(fs::read(marker).unwrap(), b"retained");
+    }
+
+    #[test]
+    fn strict_staging_names_and_non_mutating_dry_run() {
+        for name in [
+            ".t-v22.1.0-5-0",
+            ".u-v22.1.0-rc.1-5-63",
+            ".uninstall-v20.0.0-88-1760000000000000000",
+        ] {
+            assert!(staging_version(name).is_some(), "{name}");
+        }
+        for name in [
+            "v22.1.0",
+            ".t-v22.1-5-0",
+            ".t-v22.1.0-backup",
+            ".t-v22.1.0-1-64",
+            ".u-v22.1.0-0-0",
+            ".u-v22.1.0-1-01",
+            ".tmp-v22.1.0-1-7-extra",
+            ".t-v22.1.0+tag-5-0",
+        ] {
+            assert!(staging_version(name).is_none(), "{name}");
+        }
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-gc-dry-{}", process::id())));
+        let versions = root.0.join("versions");
+        let owned = versions.join(".u-v22.1.0-7-2");
+        let foreign = versions.join(".u-v22.1.0-backup");
+        for p in [&owned, &foreign] {
+            fs::create_dir_all(p).unwrap();
+        }
+        assert_eq!(garbage_collect(&root.0, true).unwrap(), 0);
+        assert!(owned.is_dir() && !root.0.join("locks").exists());
+        fs::create_dir(root.0.join("locks")).unwrap();
+        let lock = crate::win::open_lock(&root.0.join("locks/v22.1.0.lock")).unwrap();
+        assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
+        assert!(owned.is_dir());
+        drop(lock);
+        for _ in 0..2 {
+            assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
+        }
+        assert!(!owned.exists() && foreign.exists());
+    }
+
+    #[test]
+    fn pending_cleanup_keeps_complete_sdk_out_of_catalogue_until_gc() {
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-gc-pending-{}", process::id())));
+        let version = Version::new(22, 0, 0);
+        let sdk = sdk_dir(&root.0, &version);
+        write_fake_sdk(&sdk);
+        let retained = sdk_dir(&root.0, &Version::new(24, 0, 0));
+        write_fake_sdk(&retained);
+        let (state, ()) = retire_sdk(
+            &root.0,
+            &version,
+            || Ok(()),
+            |_| Err(io::Error::from_raw_os_error(32)),
+        )
+        .unwrap();
+        let Removal::Pending(path, err) = state else {
+            panic!("expected pending cleanup")
+        };
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert!(path.join("sdk/node.exe").is_file() && !sdk.exists());
+        assert!(is_valid_sdk_dir(&retained));
+        assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
+        assert!(!path.exists() && is_valid_sdk_dir(&retained));
+    }
+
+    #[test]
+    fn gc_reports_readonly_cleanup_outcome_without_modifying_other_files() {
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-gc-readonly-{}", process::id())));
+        let staging = root.0.join("versions/.u-v22.0.0-9-0");
+        fs::create_dir_all(&staging).unwrap();
+        let outside = root.0.join("keep.txt");
+        fs::write(&outside, b"keep").unwrap();
+        let file = staging.join("readonly.txt");
+        fs::write(&file, b"retired").unwrap();
+        let old_perms = fs::metadata(&file).unwrap().permissions();
+        let mut perms = old_perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        // Some Windows filesystems permit deleting read-only files. Never claim
+        // cleanup succeeded when the staging directory is still present.
+        let status = garbage_collect(&root.0, false).unwrap();
+        assert_eq!(status, if staging.exists() { 1 } else { 0 });
+        if file.exists() {
+            fs::set_permissions(file, old_perms).unwrap();
+        }
+        assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
+        assert_eq!(fs::read(outside).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn gc_does_not_follow_staging_links() {
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-gc-link-{}", process::id())));
+        let versions = root.0.join("versions");
+        let foreign = root.0.join("elsewhere");
+        fs::create_dir_all(&versions).unwrap();
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("keep"), b"keep").unwrap();
+        let link = versions.join(".u-v22.0.0-7-0");
+        match std::os::windows::fs::symlink_dir(&foreign, &link) {
+            Err(e) if e.raw_os_error() == Some(1314) => return,
+            r => r.unwrap(),
+        }
+        assert_eq!(garbage_collect(&root.0, false).unwrap(), 1);
+        assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"keep");
+        fs::remove_dir(link).unwrap();
+        let stage = versions.join(".u-v22.0.0-8-0");
+        fs::create_dir(&stage).unwrap();
+        std::os::windows::fs::symlink_dir(&foreign, stage.join("sdk")).unwrap();
+        assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
+        assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn install_rejects_non_canonical_case_sdk_directory() {
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-non-canon-{}", process::id())));
+        let version = Version::new(22, 23, 5);
+        write_fake_sdk(&root.0.join("versions/V22.23.5"));
+        let err = install_version_with_status(&root.0, &version).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("non-canonical"), "{msg}");
+        assert!(msg.contains("node-router repair 22.23.5"), "{msg}");
     }
 
     #[test]

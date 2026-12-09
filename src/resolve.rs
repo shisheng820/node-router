@@ -6,7 +6,10 @@ use crate::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    env, fs, io,
+    env, fs,
+    io::{self, Read},
+    ops::Deref,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -214,11 +217,34 @@ pub struct InstalledScan {
     pub incomplete: Vec<(PathBuf, String)>,
 }
 
-pub fn list_installed_scan(root: &Path) -> io::Result<InstalledScan> {
+/// A user-selected root may live on a redirected volume; the managed versions
+/// directory immediately below it must not itself redirect SDK lookups.
+fn has_versions_dir(root: &Path) -> io::Result<bool> {
+    let versions = root.join("versions");
+    match install::validate_managed_directory(&versions) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Directory names are hints, never proof that a usable SDK is present.
+fn visit_sdk_names(root: &Path, mut visit: impl FnMut(Version, fs::DirEntry)) -> io::Result<()> {
+    #[cfg(test)]
+    SCANS.with(|n| n.set(n.get() + 1));
+    if !has_versions_dir(root)? {
+        return Ok(());
+    }
     let versions_dir = root.join("versions");
     let entries = match fs::read_dir(&versions_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(InstalledScan::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(io::Error::other(format!(
                 "failed to read {}: {err}",
@@ -226,8 +252,6 @@ pub fn list_installed_scan(root: &Path) -> io::Result<InstalledScan> {
             )));
         }
     };
-    let mut installed = Vec::new();
-    let mut incomplete = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
@@ -246,12 +270,21 @@ pub fn list_installed_scan(root: &Path) -> io::Result<InstalledScan> {
         if name != format!("v{version}") {
             continue;
         }
+        visit(version, entry);
+    }
+    Ok(())
+}
+
+pub fn list_installed_scan(root: &Path) -> io::Result<InstalledScan> {
+    let mut installed = Vec::new();
+    let mut incomplete = Vec::new();
+    visit_sdk_names(root, |version, entry| {
         let path = entry.path();
         match install::validate_sdk_dir(&path) {
             Ok(()) => installed.push(version),
             Err(err) => incomplete.push((path, err.to_string())),
         }
-    }
+    })?;
     installed.sort();
     incomplete.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(InstalledScan {
@@ -264,16 +297,29 @@ pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
     list_installed_scan(root).map(|scan| scan.installed)
 }
 
-pub fn cached_releases_age_days(root: &Path) -> Option<u64> {
-    for path in cached_index_paths(root) {
-        if let Ok(meta) = fs::metadata(&path)
-            && let Ok(modified) = meta.modified()
-            && let Ok(age) = SystemTime::now().duration_since(modified)
-        {
-            return Some(age.as_secs() / 86_400);
-        }
+/// Entries, source and timestamp are captured together: doctor must not stat a
+/// different (possibly damaged) file than the one used for resolution.
+pub struct CachedIndex {
+    entries: Vec<ReleaseEntry>,
+    pub path: PathBuf,
+    pub fallback_reason: Option<String>,
+    modified: Option<SystemTime>,
+}
+
+impl Deref for CachedIndex {
+    type Target = [ReleaseEntry];
+    fn deref(&self) -> &[ReleaseEntry] {
+        &self.entries
     }
-    None
+}
+
+impl CachedIndex {
+    pub fn age_days(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(self.modified?)
+            .ok()
+            .map(|age| age.as_secs() / 86_400)
+    }
 }
 
 fn cached_index_paths(root: &Path) -> Vec<PathBuf> {
@@ -287,42 +333,95 @@ fn cached_index_paths(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-pub fn load_cached_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
-    let paths = cached_index_paths(root);
-    let mut last_err = None;
-    for path in &paths {
-        match fs::read(path) {
-            Ok(data) => {
-                return serde_json::from_slice(&data).map_err(|err| {
-                    io::Error::other(format!("invalid JSON in {}: {err}", path.display()))
-                });
+fn parse_release_index(data: &[u8]) -> io::Result<Vec<ReleaseEntry>> {
+    let releases: Vec<ReleaseEntry> = serde_json::from_slice(data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid JSON: {e}")))?;
+    // A release need not be LTS or downloadable for this architecture. Keep
+    // those records: a valid index with no match is not a broken index.
+    if !releases.iter().any(|r| r.parsed_version().is_some()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "index contains no valid Node.js versions",
+        ));
+    }
+    Ok(releases)
+}
+
+fn read_index_file(path: &Path) -> io::Result<CachedIndex> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(
+            "index must be a regular file, not a reparse point",
+        ));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(CachedIndex {
+        entries: parse_release_index(&data)?,
+        path: path.to_path_buf(),
+        fallback_reason: None,
+        modified: meta.modified().ok(),
+    })
+}
+
+fn recoverable_index_error(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::InvalidData)
+}
+
+fn load_index_paths(paths: &[PathBuf]) -> io::Result<CachedIndex> {
+    let mut skipped = Vec::new();
+    let mut kind = io::ErrorKind::NotFound;
+    for path in paths {
+        match read_index_file(path) {
+            Ok(mut index) => {
+                if !skipped.is_empty() {
+                    index.fallback_reason = Some(skipped.join("; "));
+                }
+                return Ok(index);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                last_err = Some(err);
-                continue;
+            Err(err) if recoverable_index_error(err.kind()) => {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    kind = io::ErrorKind::InvalidData;
+                }
+                skipped.push(format!("{}: {err}", path.display()));
             }
             Err(err) => {
-                return Err(io::Error::other(format!(
-                    "failed to read {}: {err}",
-                    path.display()
-                )));
+                skipped.push(format!("{}: {err}", path.display()));
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("cannot safely read release index: {}", skipped.join("; ")),
+                ));
             }
         }
     }
-    let detail = last_err
-        .map(|e| format!(": {e}"))
-        .unwrap_or_else(String::new);
-    let mut msg =
-        format!("LTS selection requires node-releases.json; run `node-router refresh`{detail}");
-    if is_legacy_vfox_cache(root) {
-        msg.push_str("\nhint: ");
-        msg.push_str(&legacy_vfox_hint(root));
-    }
-    Err(io::Error::other(msg))
+    Err(io::Error::new(
+        kind,
+        format!(
+            "no usable Node.js release index: {}; run `node-router refresh`",
+            skipped.join("; ")
+        ),
+    ))
+}
+
+pub fn load_cached_releases(root: &Path) -> io::Result<CachedIndex> {
+    load_index_paths(&cached_index_paths(root)).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound && is_legacy_vfox_cache(root) {
+            io::Error::new(e.kind(), format!("{e}\nhint: {}", legacy_vfox_hint(root)))
+        } else {
+            e
+        }
+    })
 }
 
 fn write_cached_releases(root: &Path, data: &[u8]) -> io::Result<()> {
     fs::create_dir_all(root)?;
+    install::validate_managed_directory(root)?;
     let locks_dir = root.join("locks");
     install::create_managed_directory(&locks_dir)?;
     let _lock = win::open_lock(&locks_dir.join("releases.lock"))?;
@@ -392,11 +491,24 @@ pub fn fetch_and_cache_releases(
     let mirror = install::mirror_url()?;
     let url = format!("{mirror}/index.json");
     let data = install::fetch_bytes(&url, 30, allow_http)?;
-    let releases: Vec<ReleaseEntry> = serde_json::from_slice(&data)
-        .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
+    cache_downloaded_index(root, &url, &data, require_cache_write)
+}
+
+fn cache_downloaded_index(
+    root: &Path,
+    url: &str,
+    data: &[u8],
+    require_cache_write: bool,
+) -> io::Result<Vec<ReleaseEntry>> {
+    let releases = parse_release_index(data).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("invalid release index from {url}: {err}"),
+        )
+    })?;
 
     let target = root.join("node-releases.json");
-    if let Err(err) = write_cached_releases(root, &data)
+    if let Err(err) = write_cached_releases(root, data)
         && require_cache_write
     {
         return Err(io::Error::other(format!(
@@ -407,11 +519,10 @@ pub fn fetch_and_cache_releases(
     Ok(releases)
 }
 
-fn find_matching_installed(
-    installed: &[Version],
-    request: &Request,
-    releases: &[ReleaseEntry],
-) -> Option<Version> {
+fn installed_matcher<'a>(
+    request: &'a Request,
+    releases: &'a [ReleaseEntry],
+) -> impl Fn(&Version) -> bool + 'a {
     let offset_name = match request {
         Request::Lts(target @ LtsTarget::Offset(_)) => resolve_lts_codename(target, releases),
         _ => None,
@@ -425,17 +536,63 @@ fn find_matching_installed(
         HashMap::new()
     };
 
+    move |version: &Version| {
+        matches_release(
+            request,
+            version,
+            release_map.get(version).copied(),
+            offset_name.as_deref(),
+        )
+    }
+}
+
+fn find_matching_installed(
+    installed: &[Version],
+    request: &Request,
+    releases: &[ReleaseEntry],
+) -> Option<Version> {
+    let matches = installed_matcher(request, releases);
     installed
         .iter()
-        .filter(|version| {
-            let entry = release_map.get(version).copied();
-            matches_release(request, version, entry, offset_name.as_deref())
-        })
+        .filter(|version| matches(version))
         .max()
         .cloned()
 }
 
+fn sdk_names(root: &Path) -> io::Result<Vec<Version>> {
+    let mut names = Vec::new();
+    visit_sdk_names(root, |version, _| names.push(version))?;
+    Ok(names)
+}
+
+// Route only to fully validated SDKs. Filter by SemVer/LTS on inexpensive
+// directory names first; a bad high candidate cannot hide a lower healthy one.
+// Inventory/doctor still inspect all entries to explain every damaged SDK.
+fn highest_healthy_match(
+    root: &Path,
+    mut names: Vec<Version>,
+    request: &Request,
+    releases: &[ReleaseEntry],
+) -> Option<ResolvedSdk> {
+    names.retain(installed_matcher(request, releases));
+    names.sort_unstable();
+    names.into_iter().rev().find_map(|version| {
+        let dir = install::sdk_dir(root, &version);
+        #[cfg(test)]
+        ROUTE_PROBES.with(|count| count.set(count.get() + 1));
+        install::is_valid_sdk_dir(&dir).then_some(ResolvedSdk { version, dir })
+    })
+}
+
 fn find_matching_remote(request: &Request, releases: &[ReleaseEntry]) -> Option<Version> {
+    find_matching_remote_on_major(request, releases, None)
+}
+
+pub fn find_matching_remote_on_major(
+    request: &Request,
+    releases: &[ReleaseEntry],
+    major: Option<u64>,
+) -> Option<Version> {
     let target = install::target_zip_key();
     let offset_name = match request {
         Request::Lts(t @ LtsTarget::Offset(_)) => resolve_lts_codename(t, releases),
@@ -448,6 +605,9 @@ fn find_matching_remote(request: &Request, releases: &[ReleaseEntry]) -> Option<
                 return None;
             }
             let version = entry.parsed_version()?;
+            if major.is_some_and(|m| version.major != m) {
+                return None;
+            }
             matches_release(request, &version, Some(entry), offset_name.as_deref())
                 .then_some(version)
         })
@@ -483,13 +643,13 @@ pub fn resolve_installed_with_cache(
     root: &Path,
     input: &str,
     installed: &[Version],
-    releases_cache: &mut Option<io::Result<Vec<ReleaseEntry>>>,
+    releases_cache: &mut Option<io::Result<CachedIndex>>,
 ) -> io::Result<Option<ResolvedSdk>> {
     let request = parse_request(input)?;
     let releases: &[ReleaseEntry] = if matches!(request, Request::Lts(_)) {
         let cached = releases_cache.get_or_insert_with(|| load_cached_releases(root));
         match cached {
-            Ok(list) => list.as_slice(),
+            Ok(list) => list,
             Err(err) => return Err(io::Error::new(err.kind(), err.to_string())),
         }
     } else {
@@ -503,10 +663,50 @@ pub fn resolve_installed_with_cache(
     )
 }
 
+fn exact_request(request: &Request) -> Option<&Version> {
+    match request {
+        Request::Range(range) => range.exact_version(),
+        _ => None,
+    }
+}
+
+/// Direct lookup is equivalent to the inventory only for canonical, valid SDKs.
+/// Windows can open V22.0.0 (or -RC rather than -rc) via case folding: use
+/// the final on-disk leaf, not the caller's spelling, for the equality check.
+fn direct_sdk(root: &Path, version: &Version) -> io::Result<Option<ResolvedSdk>> {
+    if !has_versions_dir(root)? {
+        return Ok(None);
+    }
+    let dir = install::sdk_dir(root, version);
+    if !install::is_valid_sdk_dir(&dir) {
+        return Ok(None);
+    }
+    if !install::has_canonical_leaf_name(&dir)? {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedSdk {
+        version: version.clone(),
+        dir,
+    }))
+}
+
 pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<ResolvedSdk>> {
-    let installed = list_installed(root)?;
-    let mut cache = None;
-    resolve_installed_with_cache(root, input, &installed, &mut cache)
+    let request = parse_request(input)?;
+    if let Some(version) = exact_request(&request) {
+        return direct_sdk(root, version);
+    }
+    let names = sdk_names(root)?;
+    let releases = if matches!(request, Request::Lts(_)) {
+        Some(load_cached_releases(root)?)
+    } else {
+        None
+    };
+    Ok(highest_healthy_match(
+        root,
+        names,
+        &request,
+        releases.as_deref().unwrap_or(&[]),
+    ))
 }
 
 /// Parse `input` if it specifies a single exact SemVer version (`22.23.5`, `v22.23.5`, `=22.23.5`).
@@ -536,20 +736,34 @@ pub fn derive_default_spec(input: &str, resolved: &Version) -> io::Result<String
 /// If `input` requests a single exact SemVer version (e.g. `22.22.2`, `v22.22.2`,
 /// or `=22.22.2`) that is already installed locally as a valid SDK, return it without a network lookup.
 pub fn exact_installed_version(root: &Path, input: &str) -> Option<Version> {
-    let version = parse_exact_version_spec(input)?;
-    let dir = install::sdk_dir(root, &version);
-    install::is_valid_sdk_dir(&dir).then_some(version)
+    let request = parse_request(input).ok()?;
+    direct_sdk(root, exact_request(&request)?)
+        .ok()
+        .flatten()
+        .map(|sdk| sdk.version)
 }
 
-/// If `input` requests an exact version whose directory exists under `versions\` but fails
-/// SDK integrity checks, return `(path, reason)` so errors explain the real cause.
-pub fn exact_incomplete_sdk_dir(root: &Path, input: &str) -> Option<(PathBuf, String)> {
+/// Explain why an exact local SDK cannot be used, without consulting any release index.
+pub fn exact_sdk_repair_hint(root: &Path, input: &str, include_incomplete: bool) -> Option<String> {
     let version = parse_exact_version_spec(input)?;
+    if !has_versions_dir(root).ok()? {
+        return None;
+    }
     let dir = install::sdk_dir(root, &version);
     fs::symlink_metadata(&dir).ok()?;
-    install::validate_sdk_dir(&dir)
-        .err()
-        .map(|err| (dir, err.to_string()))
+    let detail = match install::validate_sdk_dir(&dir) {
+        Err(err) if include_incomplete => format!("incomplete SDK at {} ({err})", dir.display()),
+        Ok(()) if !install::has_canonical_leaf_name(&dir).ok()? => {
+            format!(
+                "non-canonical SDK directory for v{version} at {}",
+                dir.display()
+            )
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{detail}; run `node-router repair {version}` to preserve it and install a clean copy"
+    ))
 }
 
 pub fn resolve_remote_with_releases(
@@ -581,8 +795,8 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
     let mut fetched_online: Option<Vec<ReleaseEntry>> = None;
     let releases = if matches!(request, Request::Lts(_)) {
         match load_cached_releases(root) {
-            Ok(releases) => releases,
-            Err(_) if auto => {
+            Ok(releases) => releases.entries,
+            Err(err) if auto && recoverable_index_error(err.kind()) => {
                 let fresh = fetch_and_cache_releases(root, false)?;
                 fetched_online = Some(fresh);
                 Vec::new()
@@ -594,25 +808,25 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
     };
 
     let active_releases: &[ReleaseEntry] = fetched_online.as_deref().unwrap_or(&releases);
-    let installed = list_installed(root)?;
-    if let Some(version) = find_matching_installed(&installed, &request, active_releases) {
-        return Ok(ResolvedSdk {
-            dir: install::sdk_dir(root, &version),
-            version,
-        });
+    let local = if let Some(version) = exact_request(&request) {
+        direct_sdk(root, version)?
+    } else {
+        highest_healthy_match(root, sdk_names(root)?, &request, active_releases)
+    };
+    if let Some(sdk) = local {
+        return Ok(sdk);
     }
 
-    if !auto {
-        let trimmed = input.trim();
-        let mut msg = if let Some((dir, reason)) = exact_incomplete_sdk_dir(root, trimmed) {
-            format!(
-                "Node.js {trimmed:?} (from {source_label}) has an incomplete SDK at {} ({reason}); remove it and run `node-router install {trimmed}`",
-                dir.display()
-            )
-        } else {
-            format!(
+    let trimmed = input.trim();
+    // Preserve explicit auto-install for a missing/incomplete SDK, but a non-canonical
+    // directory needs an explicit repair even when auto-install is enabled.
+    let repair_hint = exact_sdk_repair_hint(root, trimmed, !auto);
+    if !auto || repair_hint.is_some() {
+        let mut msg = match repair_hint {
+            Some(hint) => format!("Node.js {trimmed:?} (from {source_label}): {hint}"),
+            None => format!(
                 "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
-            )
+            ),
         };
         if is_legacy_vfox_cache(root) {
             msg.push_str("\nhint: ");
@@ -632,9 +846,13 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
         ))
     })?;
     let dir = install::install_version(root, &selected)?;
-    Ok(ResolvedSdk {
-        version: selected,
-        dir,
+    // An installer may report a pre-existing directory on a case-insensitive
+    // filesystem. Do not let auto-install bypass the same canonical-name rule.
+    direct_sdk(root, &selected)?.ok_or_else(|| {
+        io::Error::other(format!(
+            "installed SDK is not a valid canonical directory: {}",
+            dir.display()
+        ))
     })
 }
 
@@ -742,7 +960,12 @@ mod tests {
         assert_eq!(exact_installed_version(&root, "99.0.0"), None);
 
         let installed = list_installed(&root).unwrap();
-        let mut cache = Some(Ok(sample_releases()));
+        let mut cache = Some(Ok(CachedIndex {
+            entries: sample_releases(),
+            path: root.join("node-releases.json"),
+            fallback_reason: None,
+            modified: None,
+        }));
         let r1 = resolve_installed_with_cache(&root, "lts/*", &installed, &mut cache)
             .unwrap()
             .unwrap();
@@ -860,7 +1083,7 @@ mod tests {
                 .iter()
                 .any(|(p, r)| p.ends_with("v24.0.0") && r.contains("node.exe"))
         );
-        assert!(exact_incomplete_sdk_dir(&base, "22.23.5").is_some());
+        assert!(exact_sdk_repair_hint(&base, "22.23.5", true).is_some());
         assert!(exact_installed_version(&base, "22.23.5").is_none());
         let _ = fs::remove_dir_all(&base);
     }
@@ -885,6 +1108,287 @@ mod tests {
             same_major_updates(&installed, &releases),
             vec![(Version::new(22, 22, 1), Version::new(22, 22, 2))]
         );
+    }
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let dir = env::temp_dir().join(format!("nr-{label}-{}", process::id()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const GOOD: &[u8] = br#"[{"version":"v22.23.5","lts":"Jod"}]"#;
+
+    #[test]
+    fn cached_index_selection_and_age_follow_the_valid_copy() {
+        use std::time::Duration;
+        let base = Fixture::new("index-matrix");
+        let paths = [base.0.join("primary.json"), base.0.join("secondary.json")];
+        let old = SystemTime::now() - Duration::from_secs(35 * 86_400 + 60);
+        for (primary, secondary, selected) in [
+            (Some(GOOD), None, Some(0)),
+            (None, Some(GOOD), Some(1)),
+            (Some(&b"{"[..]), Some(GOOD), Some(1)),
+            (Some(&b""[..]), Some(GOOD), Some(1)),
+            (Some(&b"[]"[..]), Some(GOOD), Some(1)),
+            (Some(&b"{"[..]), Some(&b"{"[..]), None),
+            (Some(GOOD), Some(&b"{"[..]), Some(0)),
+            (Some(&br#"[{"version":"bad"}]"#[..]), Some(GOOD), Some(1)),
+            (None, None, None),
+        ] {
+            for (i, data) in [primary, secondary].into_iter().enumerate() {
+                if let Some(bytes) = data {
+                    fs::write(&paths[i], bytes).unwrap();
+                    if i == 1 {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&paths[i])
+                            .unwrap()
+                            .set_modified(old)
+                            .unwrap();
+                    }
+                } else if paths[i].exists() {
+                    fs::remove_file(&paths[i]).unwrap();
+                }
+            }
+            let result = load_index_paths(&paths);
+            if let Some(i) = selected {
+                let index = result.unwrap();
+                assert_eq!(index.path, paths[i]);
+                assert_eq!(index.len(), 1);
+                assert_eq!(index[0].lts_name(), Some("Jod"));
+                assert_eq!(index.fallback_reason.is_some(), i == 1);
+                if let Some(reason) = &index.fallback_reason {
+                    assert!(reason.contains("primary.json"));
+                }
+                assert_eq!(index.age_days(), Some(if i == 1 { 35 } else { 0 }));
+            } else {
+                let err = result.err().unwrap().to_string();
+                for needle in ["primary.json", "secondary.json", "refresh"] {
+                    assert!(err.contains(needle), "{err}");
+                }
+            }
+        }
+        // No matching LTS is not index corruption; permissions/unsafe path are not content corruption.
+        fs::write(&paths[0], br#"[{"version":"v20.0.0","lts":false}]"#).unwrap();
+        fs::write(&paths[1], GOOD).unwrap();
+        let chosen = load_index_paths(&paths).unwrap();
+        assert_eq!(chosen.path, paths[0]);
+        assert!(latest_lts_release(&chosen).is_none());
+        fs::remove_file(&paths[0]).unwrap();
+        fs::create_dir(&paths[0]).unwrap();
+        let err = load_index_paths(&paths)
+            .err()
+            .expect("a directory must not silently fall back");
+        assert!(!recoverable_index_error(err.kind()), "{err}");
+    }
+
+    #[test]
+    fn cache_writes_refuse_non_directory_roots_without_touching_existing_data() {
+        let parent = Fixture::new("invalid-cache-root");
+        let path = parent.0.join("not-a-directory");
+        fs::write(&path, b"existing data").unwrap();
+        assert!(write_cached_releases(&path, GOOD).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing data");
+        assert_eq!(fs::read_dir(&parent.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_download_never_replaces_cached_index() {
+        let root = Fixture::new("index-download");
+        let path = root.0.join("node-releases.json");
+        fs::write(&path, GOOD).unwrap();
+        for invalid in [&b"{"[..], b"", b"[]", br#"[{"version":"no-version"}]"#] {
+            for require in [true, false] {
+                assert!(cache_downloaded_index(&root.0, "test fixture", invalid, require).is_err());
+                assert_eq!(fs::read(&path).unwrap(), GOOD);
+            }
+        }
+        let update = br#"[{"version":"v22.23.6","lts":"Jod"}]"#;
+        cache_downloaded_index(&root.0, "test fixture", update, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), update);
+    }
+
+    #[test]
+    fn range_and_lts_probe_matching_sdk_names_highest_first() {
+        let root = Fixture::new("route-candidates");
+        let dir = root.0.join("versions");
+        for version in ["22.1.0", "22.2.0", "22.4.0-rc.1", "24.0.0", "1.0.0"] {
+            install::write_fake_sdk(&dir.join(format!("v{version}")));
+        }
+        // Highest matching stable version is incomplete.
+        fs::create_dir(dir.join("v22.3.0")).unwrap();
+        let index = serde_json::to_vec(&serde_json::json!([
+            {"version":"v22.1.0","lts":"Jod"}, {"version":"v22.2.0","lts":"Jod"},
+            {"version":"v22.3.0","lts":"Jod"}, {"version":"v24.0.0","lts":"Krypton"}
+        ]))
+        .unwrap();
+        fs::write(root.0.join("node-releases.json"), index).unwrap();
+        for (spec, expected, probes) in [
+            ("22", Some("22.2.0"), 2),
+            ("latest", Some("24.0.0"), 1),
+            ("lts/jod", Some("22.2.0"), 2),
+            ("lts/-1", Some("22.2.0"), 2),
+            (">=22.4.0-rc.0 <22.4.0", Some("22.4.0-rc.1"), 1),
+            ("26", None, 0),
+            ("lts/absent", None, 0),
+        ] {
+            ROUTE_PROBES.with(|n| n.set(0));
+            let result = resolve_installed_only(&root.0, spec).unwrap();
+            assert_eq!(
+                result.map(|sdk| sdk.version.to_string()).as_deref(),
+                expected,
+                "{spec}"
+            );
+            assert_eq!(ROUTE_PROBES.with(|n| n.get()), probes, "{spec}");
+        }
+        assert_eq!(list_installed_scan(&root.0).unwrap().incomplete.len(), 1);
+    }
+
+    #[test]
+    fn exact_lookup_independent_of_sdk_inventory() {
+        let root = Fixture::new("exact-inventory");
+        let dir = root.0.join("versions");
+        install::write_fake_sdk(&dir.join("v22.23.5"));
+        let mut count = 1;
+        for target_count in [1, 10, 100, 1000] {
+            while count < target_count {
+                fs::create_dir(dir.join(format!("v1.0.{count}"))).unwrap();
+                count += 1;
+            }
+            SCANS.with(|n| n.set(0));
+            for spec in ["22.23.5", "= v22.23.5", "22.23.5+meta"] {
+                assert_eq!(
+                    resolve(&root.0, spec, "fixture").unwrap().version,
+                    Version::new(22, 23, 5)
+                );
+            }
+            assert!(
+                resolve_installed_only(&root.0, "22.23.6")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(resolve_installed_only(&root.0, "1.0.1").unwrap().is_none());
+            assert_eq!(SCANS.with(|n| n.get()), 0);
+        }
+        install::write_fake_sdk(&dir.join("v22.24.0-rc.2"));
+        assert_eq!(
+            resolve_installed_only(&root.0, "22.24.0-rc.2")
+                .unwrap()
+                .unwrap()
+                .version
+                .to_string(),
+            "22.24.0-rc.2"
+        );
+        assert!(
+            resolve_installed_only(&root.0, "22.24.0-RC.2")
+                .unwrap()
+                .is_none()
+        );
+        install::write_fake_sdk(&dir.join("V23.0.0"));
+        assert!(resolve_installed_only(&root.0, "23.0.0").unwrap().is_none());
+        assert_eq!(
+            resolve_installed_only(&root.0, "22")
+                .unwrap()
+                .unwrap()
+                .version,
+            Version::new(22, 23, 5)
+        );
+        assert!(resolve_installed_only(&root.0, "22 ||").is_err());
+    }
+
+    #[test]
+    fn exact_and_range_reject_directory_junctions() {
+        let temp = Fixture::new("resolve-junction");
+        let root = temp.0.join("root");
+        let external = temp.0.join("external");
+        let actual = external.join("v22.23.5");
+        install::write_fake_sdk(&actual);
+        fs::create_dir(&root).unwrap();
+        // Only fixed relative names enter cmd.exe; junctions do not require
+        // developer mode/elevation. mklink treats relative targets as relative
+        // to its working directory at creation, not the junction parent.
+        fn junction(cwd: &Path, link: &str, target: &str) {
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(cwd)
+                .args(["/D", "/C", "mklink", "/J", link, target])
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        junction(&temp.0, r"root\versions", "external");
+        for request in ["22.23.5", "22"] {
+            assert!(resolve_installed_only(&root, request).is_err());
+        }
+        fs::remove_dir(root.join("versions")).unwrap();
+        fs::create_dir(root.join("versions")).unwrap();
+        junction(&temp.0, r"root\versions\v22.23.5", r"external\v22.23.5");
+        for request in ["22.23.5", "22"] {
+            assert!(resolve_installed_only(&root, request).unwrap().is_none());
+        }
+        fs::remove_dir(root.join("versions/v22.23.5")).unwrap();
+        assert!(actual.join("node.exe").is_file());
+    }
+
+    /// `cargo test --release resolver_benchmark -- --ignored --nocapture`.
+    /// Compares the previous scan-all algorithm with direct lookup, sharing the
+    /// exact same build and SDK validation. No mock executable is ever run.
+    #[test]
+    #[ignore = "manual Windows resolver benchmark; creates 1000 structured SDKs"]
+    fn resolver_benchmark() {
+        let root = Fixture::new("resolver-bench");
+        let dir = root.0.join("versions");
+        let target = Version::new(22, 23, 5);
+        let spec = "22.23.5";
+        install::write_fake_sdk(&install::sdk_dir(&root.0, &target));
+        let mut n = 1;
+        println!("sdk_count,implementation,iteration,microseconds");
+        for size in [1, 10, 100, 1000] {
+            while n < size {
+                install::write_fake_sdk(&dir.join(format!("v1.0.{n}")));
+                n += 1;
+            }
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..33 {
+                for j in 0..2 {
+                    let mode = (i + j) % 2;
+                    let now = std::time::Instant::now();
+                    let actual = if mode == 0 {
+                        let req = parse_request(spec).unwrap();
+                        find_matching_installed(&list_installed(&root.0).unwrap(), &req, &[])
+                            .unwrap()
+                    } else {
+                        resolve(&root.0, spec, "benchmark").unwrap().version
+                    };
+                    let us = now.elapsed().as_micros();
+                    assert_eq!(actual, target);
+                    if i > 0 {
+                        samples[mode].push(us);
+                        println!("{size},{mode},{i},{us}");
+                    }
+                }
+            }
+            for (mode, mut group) in samples.into_iter().enumerate() {
+                group.sort_unstable();
+                println!(
+                    "summary sdk={size} mode={} median_us={} p95_us={}",
+                    ["scan", "direct"][mode],
+                    (group[15] + group[16]) as f64 / 2.0,
+                    group[30]
+                );
+            }
+        }
     }
 
     #[test]

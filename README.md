@@ -60,7 +60,7 @@ npm --version
 
 | 命令 | 说明 |
 |---|---|
-| `node-router install [--default] [<spec>]` | 下载、校验 SHA-256 并原子安装匹配的最高版本（别名 `i`；省略参数时读取当前目录 `.node-version`/`.nvmrc`；加 `--default`/`-d` 同步更新默认版本） |
+| `node-router install [--offline] [--default] [<spec>]` | 下载、校验 SHA-256 并原子安装匹配的最高版本（别名 `i`；省略参数时读取当前目录 `.node-version`/`.nvmrc`；加 `--default`/`-d` 同步更新默认版本） |
 | `node-router uninstall [--force] <version>` | 卸载指定精确版本（别名 `rm`、`remove`；若卸载会令默认配置失效，默认拒绝并提示先切换默认版本，加 `--force`/`-f` 强制卸载） |
 | `node-router list` | 列出已安装版本，并标记当前目录生效版本（`active`）与默认版本（`default`）（别名 `ls`） |
 | `node-router default [<spec>]` | 查看或设置默认版本规格（支持精确版本、范围、`lts/*` 等，保存在 `<root>\default`） |
@@ -70,6 +70,8 @@ npm --version
 | `node-router setup [--force] [<bin-dir>]` | 在指定目录（默认当前 exe 目录）创建/更新全部硬链接 shim；默认拒绝覆盖非本工具文件（加 `--force` 强制覆盖），运行中被占用的 shim 会自动改名热替换 |
 
 `setup` 会先准备所有新入口。替换失败时会尝试恢复原文件，无法恢复的文件会保留并报告备份路径。`uninstall` 会先将 SDK 移出可选版本目录，再删除文件。如果文件占用导致清理未完成，命令会报告剩余文件的位置。
+
+维护手册：[卸载、默认版本保护与残留清理](docs/maintenance.md) · [SDK 深度检查与修复](docs/sdk-health.md)。
 
 ## 选版规则与窗口隔离
 
@@ -82,6 +84,12 @@ npm --version
 
 - **临时覆盖当前窗口**：PowerShell 运行 `$env:NODE_ROUTE_VERSION = '24'`，CMD 运行 `set "NODE_ROUTE_VERSION=24"`；清空后立即恢复自动选版，不影响其他终端窗口。
 - **启动真实 SDK 子窗口**：运行 `nodeenv.exe $env:ComSpec`（PowerShell）或 `nodeenv.exe "%SystemRoot%\System32\cmd.exe"`（CMD），可把当前选中的真实 SDK 目录放到 `PATH` 最前面，后续子进程直连 `node.exe` 零转发开销。`npm run` 启动的子进程同样继承真实 SDK `PATH`。
+
+## 离线复用和更新提示
+
+`node-router install --offline` 从当前项目读版本要求；也可以直接指定，如 `node-router install --offline --default "~22.20.0"`。只在本机通过常规完整性检查的 SDK 中选最高匹配项，不会下载、也不检查远端。没有匹配时退出失败，不改默认配置。`lts/jod`、`lts/-1` 等 LTS 规格还需要有效的本地发布索引，可提前联网执行 `node-router refresh`。成功后默认版本的写入规则与普通安装相同。不加 `--offline` 时保留原有行为：已装精确版本直接复用，范围和 LTS 仍在线查找。
+
+`list` 的 `inventory` 表示该主版本的库存，不代表当前项目可以升级到它。项目和默认配置分别按自己的约束计算可用更新；`doctor` 只建议缓存中兼容的同主版本，并给出精确安装命令，不会修改项目或跨主版本。配置不可读、格式错误与合法但未安装的规格会分开提示。
 
 ## 自动安装与镜像
 
@@ -101,11 +109,14 @@ $env:NODE_ROUTE_AUTO_INSTALL = '1'
 
 - `npm` 和 `npx` 直接使用选定 SDK 自带的 `npm-cli.js` / `npx-cli.js`（跳过 `.cmd` 包装器）。
 - `corepack`、`pnpm`、`pnpx`、`yarn`、`yarnpkg` 走选定 SDK 自带的 Corepack；对于不再捆绑 Corepack 的 Node 25+，自动回退到 `NODE_ROUTE_COREPACK_DIST` 或 `<root>\corepack\dist`。
-- 为避免 Corepack 静默联网拉最新版或修改项目的 `package.json`，经由 `corepack`/`pnpm`/`pnpx`/`yarn`/`yarnpkg` 入口启动时，若用户未显式设置，转发器会默认传入 `COREPACK_DEFAULT_TO_LATEST=0` 和 `COREPACK_ENABLE_AUTO_PIN=0`；需要官方默认行为时显式将其设为 `1` 即可。
+- 所有 Router 入口都会为子进程补上尚未设置的 `COREPACK_DEFAULT_TO_LATEST=0` 和 `COREPACK_ENABLE_AUTO_PIN=0`，包括 `npm run` 和 `nodeenv` 启动后直连 SDK 包装器的子进程。这是为了避免 Corepack 默认查询最新版、自动写入项目的 `packageManager` 字段，并不是禁止所有网络访问；显式设置的值（如 `1`）原样保留。Router 之外单独启动的进程不受影响。
+- `doctor` 会分别检查当前与默认 SDK 的五个 Corepack 入口，以及 CMD 对九个命令的实际查找结果。它不执行找到的文件，也不检查 PowerShell 自己定义的别名或函数。
 
 ## 数据目录结构
 
 默认数据目录为 `%LOCALAPPDATA%\NodeRouter`（可通过绝对路径环境变量 `NODE_ROUTE_ROOT` 覆盖）：
+
+显式指定的 `NODE_ROUTE_ROOT` 可以是指向现有数据目录的 Windows 目录联接（junction）。无需移动已有 SDK 或重建默认配置；路由和管理命令使用同一目标。此例外只适用于指定的根目录，不放宽根下受管理目录和文件的检查。
 
 ```text
 %LOCALAPPDATA%\NodeRouter\
