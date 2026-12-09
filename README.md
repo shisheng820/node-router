@@ -10,7 +10,28 @@ Windows 上完全自包含的 Node.js 版本管理器与极速命令转发器。
 - **Windows 友好**：`.node-version` / `.nvmrc` 兼容 UTF-8 / UTF-16LE / UTF-16BE BOM（包含 PowerShell 5.1 重定向生成的文件）以及 `#` 注释。
 - **Corepack 原生路由**：优先调用所选 SDK 自带 Corepack，Node 25+ 自动回退 `<root>\corepack\dist` 或 `NODE_ROUTE_COREPACK_DIST`。
 
-## 构建与安装
+## 安装
+
+### 方式一：PowerShell 一键安装（推荐）
+
+自动下载对应架构（x64 / ARM64）的 GitHub Release、校验 `SHA256SUMS.txt`、通过 `node-router setup` 创建硬链接 shim，并将 `%LOCALAPPDATA%\NodeRouter\bin` 置顶到用户 `PATH`：
+
+```powershell
+irm https://raw.githubusercontent.com/shisheng820/node-router/main/scripts/install.ps1 | iex
+```
+
+如需指定版本或自定义目录，可下载 [scripts/install.ps1](scripts/install.ps1) 后传入 `-Version`、`-BinDir`、`-NoPath`、`-Force`。
+
+### 方式二：Scoop
+
+本仓库内置 [bucket/node-router.json](bucket/node-router.json)，可直接作为 Scoop bucket 安装。安装时通过 `post_install` 调用 `node-router setup` 并使用 `env_add_path` 暴露真实硬链接目录，**不经由 Scoop 二次 shim，保持单跳转发**：
+
+```powershell
+scoop bucket add node-router https://github.com/shisheng820/node-router
+scoop install node-router/node-router
+```
+
+### 方式三：从源码构建
 
 在 Windows 上使用 Rust 1.89 或更新版本：
 
@@ -19,16 +40,16 @@ cargo build --release
 .\target\release\node-router.exe setup "$env:LOCALAPPDATA\NodeRouter\bin"
 ```
 
-`setup` 会将 `node-router.exe` 复制到目标目录，并在同目录通过 NTFS 硬链接创建 `node.exe`、`npm.exe`、`npx.exe`、`corepack.exe`、`pnpm.exe`、`pnpx.exe`、`yarn.exe`、`yarnpkg.exe` 和 `nodeenv.exe`。
+`setup` 会将 `node-router.exe` 复制到目标目录，并在同目录通过 NTFS 硬链接创建 `node.exe`、`npm.exe`、`npx.exe`、`corepack.exe`、`pnpm.exe`、`pnpx.exe`、`yarn.exe`、`yarnpkg.exe` 和 `nodeenv.exe`。确保该目录排在 `PATH` 中其他 Node 安装路径之前。
 
-将 `%LOCALAPPDATA%\NodeRouter\bin` 放到用户 `PATH` 的最前面，然后安装并设置默认 Node.js：
+### 安装第一个 Node.js 版本
 
 ```powershell
-# 可选：中国大陆用户可设置镜像加速
+# 可选：中国大陆用户可设置镜像加速（仍默认向官方 nodejs.org 校验 SHA-256）
 $env:NODE_ROUTE_MIRROR = 'https://npmmirror.com/mirrors/node'
 
 node-router install lts/*
-node-router list
+node-router doctor
 node --version
 npm --version
 ```
