@@ -2,13 +2,54 @@ use std::{
     fs,
     io::{self, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Component, Path, PathBuf, Prefix},
     process, thread,
     time::Duration,
 };
 
 type Bool = i32;
 type Dword = u32;
+
+#[link(name = "pathcch")]
+unsafe extern "system" {
+    fn PathCchStripPrefix(path: *mut u16, len: usize) -> i32;
+}
+
+// Rust returns a verbatim path from canonicalize. That spelling is valid for
+// filesystem operations, but not necessarily for JS argv (e.g. npm's lstat).
+// Only drive and UNC paths have a conventional spelling; leave device and
+// volume namespaces intact. Avoid lossy string conversion for Windows paths.
+fn conventional_root(path: &Path) -> Option<PathBuf> {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    if !matches!(
+        prefix.kind(),
+        Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
+    ) {
+        return None;
+    }
+    let mut buf: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: writable NUL-terminated UTF-16 buffer; length includes the NUL.
+    if unsafe { PathCchStripPrefix(buf.as_mut_ptr(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0)?;
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+pub fn interop_root(target: PathBuf) -> PathBuf {
+    // DOS normalization can change names (e.g. a trailing period). Never
+    // use a prettified path for a different object. This runs only for an
+    // explicitly redirected root, not for ordinary roots or SDK children.
+    conventional_root(&target)
+        .filter(|p| fs::canonicalize(p).is_ok_and(|resolved| resolved == target))
+        .unwrap_or(target)
+}
 
 const CTRL_C_EVENT: Dword = 0;
 const CTRL_BREAK_EVENT: Dword = 1;
@@ -163,6 +204,25 @@ pub fn install_ctrl_handler() {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn conventional_spelling_distinguishes_dos_unc_and_device_namespaces() {
+        for (path, expected) in [
+            (r"\\?\C:\data dir\日本語", Some(r"C:\data dir\日本語")),
+            (r"\\?\UNC\server\share\data", Some(r"\\server\share\data")),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\data",
+                None,
+            ),
+            (r"\\.\pipe\example", None),
+            (r"C:\already-normal", None),
+        ] {
+            assert_eq!(
+                conventional_root(Path::new(path)),
+                expected.map(PathBuf::from)
+            );
+        }
+    }
 
     #[test]
     fn rename_with_retry_recovers_from_transient_lock() {

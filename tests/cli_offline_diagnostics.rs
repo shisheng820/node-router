@@ -315,3 +315,39 @@ fn diagnostics_recommend_compatible_same_major_updates_for_each_source() {
     let d = f.run(&["doctor"]).stdout;
     assert!(!d.contains("compatible update: v24"), "{d}");
 }
+
+#[test]
+fn explicitly_selected_junction_and_real_root_share_management_state() {
+    let mut f = Fixture::new();
+    f.sdk("22.1.0");
+    f.sdk("20.1.0");
+    let real = f.root.clone();
+    // Fixed relative operands: no user paths interpreted by cmd, no elevation needed.
+    let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+    let mklink = Command::new(cmd)
+        .current_dir(&f.dir)
+        .args(["/D", "/C", "mklink", "/J", "alias", "root"])
+        .output()
+        .unwrap();
+    assert!(mklink.status.success(), "{mklink:?}");
+    f.root = f.dir.join("alias");
+    for args in [
+        &["default", "20.1.0"][..],
+        &["install", "--offline", "--default", "22.1.0"],
+        &["current"],
+        &["install", "--default", "22.1.0"],
+        &["uninstall", "20.1.0"],
+        &["gc", "--dry-run"],
+    ] {
+        let output = f.run(args);
+        assert!(output.ok, "{args:?}: {}", output.stderr);
+    }
+    assert_eq!(fs::read(real.join("default")).unwrap(), b"22.1.0\n");
+    assert!(real.join("versions/v22.1.0/node.exe").is_file());
+    assert!(!real.join("versions/v20.1.0").exists());
+    assert!(real.join("locks/default.lock").is_file());
+    fs::remove_dir(&f.root).unwrap(); // remove the link itself
+    f.root = real;
+    let current = f.run(&["current"]);
+    assert!(current.ok && current.stdout.contains("Version : v22.1.0"));
+}

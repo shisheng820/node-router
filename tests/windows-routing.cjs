@@ -138,6 +138,20 @@ try {
   checkProbe('corepack', [], { NODE_ROUTE_VERSION: '26.0.0' }, ['0', '0'], sdk26, path.join(managed, 'corepack.js'));
   checkProbe('corepack', [], { NODE_ROUTE_VERSION: '26.0.0', NODE_ROUTE_COREPACK_DIST: custom },
     ['0', '0'], sdk26, path.join(custom, 'corepack.js'));
+  // An explicit junction is a supported data root. Exercise the actual npm
+  // lifecycle and JS entry arguments, not just a successful router lookup.
+  const alias = path.join(tmp, 'redirected data');
+  fs.symlinkSync(root, alias, 'junction');
+  const viaAlias = { NODE_ROUTE_ROOT: alias };
+  const npmRun = run(path.join(bin, 'npm.exe'), ['run', '--silent', 'probe'], viaAlias);
+  const line = npmRun.split(/\r?\n/).find(x => x.startsWith('ROUTE_PROBE '));
+  assert.ok(line, npmRun);
+  assert.equal(JSON.parse(line.slice('ROUTE_PROBE '.length))[4], bundledScript);
+  for (const name of ['npm', 'npx']) {
+    const exe = path.join(bin, name + '.exe');
+    assert.equal(run(exe, ['--version'], viaAlias), run(exe, ['--version']));
+  }
+  checkProbe('corepack', [], viaAlias, ['0', '0'], sdk22, bundledScript);
   assert.equal(fs.readFileSync(manifest, 'utf8'), manifestBytes);
   console.log('PASS: all CMD shims, per-entry Corepack resolution and offline real npm run inheritance');
 } finally {

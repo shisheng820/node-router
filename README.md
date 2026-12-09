@@ -116,6 +116,8 @@ $env:NODE_ROUTE_AUTO_INSTALL = '1'
 
 默认数据目录为 `%LOCALAPPDATA%\NodeRouter`（可通过绝对路径环境变量 `NODE_ROUTE_ROOT` 覆盖）：
 
+显式指定的 `NODE_ROUTE_ROOT` 可以是指向现有数据目录的 Windows 目录联接（junction）。无需移动已有 SDK 或重建默认配置；路由和管理命令使用同一目标。此例外只适用于指定的根目录，不放宽根下受管理目录和文件的检查。
+
 ```text
 %LOCALAPPDATA%\NodeRouter\
 ├── bin\                  # node-router.exe 与 9 个硬链接 shim

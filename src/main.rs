@@ -717,6 +717,19 @@ fn resolve_root() -> io::Result<PathBuf> {
                     "NODE_ROUTE_ROOT must be an absolute path (got {trimmed:?})"
                 )));
             }
+            // The operator may deliberately relocate this root with a junction.
+            // Resolve only the selected root, never a managed path below it.
+            // This also keeps all locks and mutations on one target per command.
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_attributes() & install::FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                    let target = fs::canonicalize(&path)?;
+                    install::validate_managed_directory(&target)?;
+                    return Ok(win::interop_root(target));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {} // first use
+                Err(err) => return Err(err),
+            }
             return Ok(path);
         }
     }

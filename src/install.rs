@@ -318,7 +318,7 @@ pub fn sdk_dir(root: &Path, version: &Version) -> PathBuf {
     root.join("versions").join(format!("v{version}"))
 }
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 pub(crate) fn validate_managed_directory(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
