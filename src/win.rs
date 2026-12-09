@@ -59,7 +59,7 @@ pub fn cmd_searches_current_directory() -> bool {
     unsafe { NeedCurrentDirectoryForExePathW(NODE.as_ptr()) != 0 }
 }
 
-pub fn open_lock(path: &Path) -> io::Result<fs::File> {
+fn open_lock_handle(path: &Path) -> io::Result<fs::File> {
     // Deny delete sharing so another caller cannot replace the locked file.
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -76,8 +76,22 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
             path.display()
         )));
     }
+    Ok(lock)
+}
+
+pub fn open_lock(path: &Path) -> io::Result<fs::File> {
+    let lock = open_lock_handle(path)?;
     lock.lock()?;
     Ok(lock)
+}
+
+pub fn try_open_lock(path: &Path) -> io::Result<Option<fs::File>> {
+    let lock = open_lock_handle(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 
 pub fn write_config_atomic(path: &Path, data: &[u8]) -> io::Result<()> {

@@ -76,3 +76,6 @@ jobs:
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
           exit 0
+
+      - name: Offline Windows shim and Corepack integration
+        run: node tests/windows-routing.cjs target/release/node-router.exe
