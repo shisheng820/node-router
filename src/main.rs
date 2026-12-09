@@ -170,15 +170,39 @@ impl Drop for SetupStage {
     }
 }
 
-fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<SetupReport> {
-    fs::create_dir_all(bin_dir)?;
-    let _lock = win::open_lock(&bin_dir.join(".node-router.setup.lock"))?;
-    let master = bin_dir.join("node-router.exe");
-    let same_master = master_src
+fn create_setup_stage(bin_dir: &Path) -> io::Result<SetupStage> {
+    let pid = process::id();
+    for attempt in 0..16u32 {
+        let stage_dir = bin_dir.join(format!(".node-router.setup.{pid}.{attempt}"));
+        match fs::create_dir(&stage_dir) {
+            Ok(()) => return Ok(SetupStage(stage_dir)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other(format!(
+        "no free setup staging directory in {}",
+        bin_dir.display()
+    )))
+}
+
+fn is_same_regular_file(source: &Path, target: &Path) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return false;
+    }
+    source
         .canonicalize()
         .ok()
-        .zip(master.canonicalize().ok())
-        .is_some_and(|(a, b)| a == b);
+        .zip(target.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<SetupReport> {
+    let master = bin_dir.join("node-router.exe");
 
     // Pre-flight check across ALL targets before mutating anything:
     // - Use symlink_metadata so dangling symlinks cannot bypass checks
@@ -218,16 +242,28 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
         }
         Ok(())
     };
-    if !same_master {
-        check_target(&master)?;
-    }
-    for name in SHIM_NAMES {
-        check_target(&bin_dir.join(format!("{name}.exe")))?;
+    let check_all = |same_master: bool| -> io::Result<()> {
+        if !same_master {
+            check_target(&master)?;
+        }
+        for name in SHIM_NAMES {
+            check_target(&bin_dir.join(format!("{name}.exe")))?;
+        }
+        Ok(())
+    };
+
+    // Read-only pre-flight before creating bin_dir or .node-router.setup.lock so
+    // refusing an unrelated directory leaves zero stray files behind.
+    if fs::symlink_metadata(bin_dir).is_ok() {
+        check_all(is_same_regular_file(master_src, &master))?;
     }
 
-    let stage_dir = bin_dir.join(format!(".node-router.setup.{}", process::id()));
-    fs::create_dir(&stage_dir)?;
-    let stage = SetupStage(stage_dir);
+    fs::create_dir_all(bin_dir)?;
+    let _lock = win::open_lock(&bin_dir.join(".node-router.setup.lock"))?;
+    let same_master = is_same_regular_file(master_src, &master);
+    check_all(same_master)?;
+
+    let stage = create_setup_stage(bin_dir)?;
     let staged_master = if same_master {
         master.clone()
     } else {
@@ -1344,11 +1380,12 @@ mod tests {
         fs::write(&foreign_node, b"MZ_FOREIGN_NODE_BINARY").unwrap();
         assert!(!is_node_router_binary(&foreign_node).unwrap());
 
-        // Without --force: setup must abort before modifying anything
+        // Without --force: setup must abort before modifying anything (including no stray lock file)
         let err = setup_shims(&master_src, &bin_dir, false).unwrap_err();
         assert!(err.to_string().contains("refusing to overwrite"));
         assert_eq!(fs::read(&foreign_node).unwrap(), b"MZ_FOREIGN_NODE_BINARY");
         assert!(!bin_dir.join("npm.exe").exists());
+        assert!(!bin_dir.join(".node-router.setup.lock").exists());
 
         // Stale .old.* backup present
         let stale = bin_dir.join(".npx.exe.old.99999");
@@ -1388,6 +1425,54 @@ mod tests {
         );
         assert!(dir_conflict_bin.join("node.exe").is_dir());
         assert!(!dir_conflict_bin.join("npm.exe").exists());
+        assert!(!dir_conflict_bin.join(".node-router.setup.lock").exists());
+
+        // Pre-existing leftover stage dir with current PID must not block setup
+        let leftover_stage = bin_dir.join(format!(".node-router.setup.{}.0", process::id()));
+        fs::create_dir(&leftover_stage).unwrap();
+        let report3 = setup_shims(&master_src, &bin_dir, false).unwrap();
+        assert_eq!(report3.linked + report3.copied, SHIM_NAMES.len());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn setup_does_not_treat_symlinked_master_as_same_master() {
+        let base = env::temp_dir().join(format!("node-router-test-sym-master-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let master_src = src_dir.join("node-router.exe");
+        let fake_router = [b"MZ", BINARY_MARKER.as_slice()].concat();
+        fs::write(&master_src, &fake_router).unwrap();
+
+        let sym_master = bin_dir.join("node-router.exe");
+        match std::os::windows::fs::symlink_file(&master_src, &sym_master) {
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                let _ = fs::remove_dir_all(&base);
+                return;
+            }
+            result => result.unwrap(),
+        }
+
+        // Without --force: must refuse the symlink and leave no lock file or shims
+        let err = setup_shims(&master_src, &bin_dir, false).unwrap_err();
+        assert!(err.to_string().contains("existing symlink"), "{err}");
+        assert!(!bin_dir.join(".node-router.setup.lock").exists());
+        assert!(!bin_dir.join("node.exe").exists());
+
+        // With --force: replaces symlink with a regular standalone copy
+        setup_shims(&master_src, &bin_dir, true).unwrap();
+        assert!(
+            !fs::symlink_metadata(&sym_master)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&sym_master).unwrap(), fake_router);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -455,6 +455,17 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
         }
     })?;
     let dir = sdk_dir(root, version);
+    // Avoid creating a lock file for a non-existent version before checking presence.
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(not_installed()),
+        Err(err) => {
+            return Err(io::Error::other(format!(
+                "failed to inspect {}: {err}",
+                dir.display()
+            )));
+        }
+    }
     let locks_dir = root.join("locks");
     create_managed_directory(&locks_dir)?;
     let _lock = crate::win::open_lock(&locks_dir.join(format!("v{version}.lock")))?;
@@ -527,6 +538,18 @@ mod tests {
         uninstall_version(&root.0, &version).unwrap();
         assert!(!sdk.exists());
         assert_eq!(fs::read_dir(root.0.join("versions")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn uninstall_missing_version_does_not_create_lock_file() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-uninstall-miss-{}", process::id())),
+        );
+        fs::create_dir_all(root.0.join("versions")).unwrap();
+        let missing = Version::new(99, 99, 99);
+        let err = uninstall_version(&root.0, &missing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!root.0.join("locks").join("v99.99.99.lock").exists());
     }
 
     #[test]
