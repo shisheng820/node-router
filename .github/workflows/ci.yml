@@ -67,6 +67,8 @@ jobs:
             Set-Content -Path "$tmp\foreign\node.exe" -Value "FOREIGN"
             & $exe setup "$tmp\foreign" 2>$null
             if ($LASTEXITCODE -eq 0) { throw "expected refusal on foreign node.exe" }
+            $global:LASTEXITCODE = 0
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
+          exit 0
