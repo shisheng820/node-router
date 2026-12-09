@@ -784,10 +784,39 @@ fn detect_entry(argv0: &OsStr) -> String {
         .to_ascii_lowercase()
 }
 
+fn lock_default_file(root: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(root)?;
+    let locks_dir = root.join("locks");
+    install::create_managed_directory(&locks_dir)?;
+    win::open_lock(&locks_dir.join("default.lock"))
+}
+
 fn write_default_file(root: &Path, spec: &str) -> io::Result<()> {
+    let _lock = lock_default_file(root)?;
     let path = root.join("default");
     win::write_config_atomic(&path, format!("{spec}\n").as_bytes())
         .map_err(|err| io::Error::other(format!("failed to write {}: {err}", path.display())))
+}
+
+/// Atomically initialize `<root>\default` only when it does not exist yet,
+/// serialized with `write_default_file` via `locks\default.lock` so concurrent
+/// installs or explicit `node-router default` updates cannot clobber each other.
+fn init_default_file_if_absent(root: &Path, spec: &str) -> io::Result<bool> {
+    let _lock = lock_default_file(root)?;
+    let path = root.join("default");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(io::Error::other(format!(
+                "failed to inspect {}: {err}",
+                path.display()
+            )));
+        }
+    }
+    win::write_config_atomic(&path, format!("{spec}\n").as_bytes())
+        .map_err(|err| io::Error::other(format!("failed to write {}: {err}", path.display())))?;
+    Ok(true)
 }
 
 fn ensure_no_extra_args(
@@ -849,12 +878,11 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             };
             let version = resolve::resolve_remote(root, &spec)?;
             install::install_version(root, &version)?;
-            if !root.join("default").exists()
-                && env::var("NODE_ROUTE_DEFAULT")
-                    .map(|v| v.trim().is_empty())
-                    .unwrap_or(true)
+            if env::var("NODE_ROUTE_DEFAULT")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+                && init_default_file_if_absent(root, &version.to_string())?
             {
-                write_default_file(root, &version.to_string())?;
                 eprintln!("node-router: set default Node.js to {version}");
             }
             Ok(0)
@@ -1508,6 +1536,46 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"22.22.2\n");
         assert_eq!(fs::read(&external).unwrap(), b"unchanged");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn init_default_file_if_absent_is_atomic_and_preserves_existing() {
+        let root = env::temp_dir().join(format!("node-router-test-init-default-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Concurrent initializers must succeed with exactly one winner and never overwrite
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for ver in ["20.19.0", "22.22.2", "24.1.0"] {
+            let r = root.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                init_default_file_if_absent(&r, ver).unwrap()
+            }));
+        }
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(winners, 1);
+
+        let chosen = fs::read_to_string(root.join("default")).unwrap();
+        assert!(["20.19.0\n", "22.22.2\n", "24.1.0\n"].contains(&chosen.as_str()));
+
+        // Subsequent init must not overwrite explicit or previously initialized default
+        assert!(!init_default_file_if_absent(&root, "99.0.0").unwrap());
+        assert_eq!(fs::read_to_string(root.join("default")).unwrap(), chosen);
+
+        // Explicit write_default_file still updates cleanly
+        write_default_file(&root, "22.22.2").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("default")).unwrap(),
+            "22.22.2\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

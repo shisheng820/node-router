@@ -324,7 +324,7 @@ fn validate_managed_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn create_managed_directory(path: &Path) -> io::Result<()> {
+pub fn create_managed_directory(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => validate_managed_directory(path),

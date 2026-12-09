@@ -126,25 +126,75 @@ function Test-PersistedPathPrecedence {
     }
 }
 
+function Merge-RawPathEntries {
+    param(
+        [string]$RawPath,
+        [string]$Directory
+    )
+    $normDir = $Directory.TrimEnd('\', '/')
+    $expandedTarget = [Environment]::ExpandEnvironmentVariables($normDir).TrimEnd('\', '/')
+    $entries = @()
+    if ($RawPath) {
+        $entries = @($RawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $filtered = @($entries | Where-Object {
+        $expandedEntry = [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/')
+        $expandedEntry -ine $expandedTarget
+    })
+    return ((@($normDir) + $filtered) -join ';')
+}
+
+function Send-EnvironmentChangeBroadcast {
+    try {
+        if (-not ('NodeRouterWin32Env' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NodeRouterWin32Env {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+        uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][NodeRouterWin32Env]::SendMessageTimeoutW(
+            [IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$result
+        )
+    } catch {
+    }
+}
+
 function Add-ToUserPath {
     param([string]$Directory)
     $norm = $Directory.TrimEnd('\', '/')
-    $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $entries = @()
-    if ($currentUserPath) {
-        $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $envKey) {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     }
-    $filtered = @($entries | Where-Object { $_.Trim().Trim('"').TrimEnd('\', '/') -ine $norm })
-    $updated = (@($norm) + $filtered) -join ';'
-    if ($currentUserPath -ne $updated) {
-        [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
-        Write-Host "Prepended $norm to User PATH."
+    try {
+        $rawUserPath = $envKey.GetValue(
+            'Path',
+            '',
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($null -ne $envKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) {
+            $valueKind = $envKey.GetValueKind('Path')
+        }
+        $updated = Merge-RawPathEntries -RawPath ([string]$rawUserPath) -Directory $norm
+        if ([string]$rawUserPath -ne $updated) {
+            $envKey.SetValue('Path', $updated, $valueKind)
+            Send-EnvironmentChangeBroadcast
+            Write-Host "Prepended $norm to User PATH."
+        }
+    } finally {
+        $envKey.Dispose()
     }
 
     # Update current session PATH as well
-    $sessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $sessionFiltered = @($sessionEntries | Where-Object { $_.Trim().Trim('"').TrimEnd('\', '/') -ine $norm })
-    $env:Path = (@($norm) + $sessionFiltered) -join ';'
+    $env:Path = Merge-RawPathEntries -RawPath $env:Path -Directory $norm
 }
 
 if (-not [System.IO.Path]::IsPathRooted($BinDir) -or ($BinDir -notmatch '^[A-Za-z]:[\\/]' -and $BinDir -notmatch '^\\\\')) {

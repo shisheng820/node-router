@@ -30,7 +30,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
           $expected = $tag -replace '^v', ''
           $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
@@ -53,15 +56,22 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package zip
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TARGET: ${{ matrix.target }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
-          $arch = '${{ matrix.arch }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
+          $arch = $env:MATRIX_ARCH
+          $target = $env:MATRIX_TARGET
           $stage = "dist-stage-$arch"
           $zip = "node-router-$tag-windows-$arch.zip"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\node-router.exe" "$stage\node-router.exe"
+          Copy-Item "target\$target\release\node-router.exe" "$stage\node-router.exe"
           Copy-Item LICENSE "$stage\LICENSE"
           Copy-Item README.md "$stage\README.md"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
@@ -111,12 +121,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
           $isPrerelease = ($tag -replace '^v', '') -match '-'
           $files = @(Get-ChildItem release-assets\* | Select-Object -ExpandProperty FullName)
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          gh release view $tag *> $null
+          gh release view -- $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = $prevEap
           if ($exists) {
@@ -132,7 +145,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
           $ver = $tag -replace '^v', ''
           if ($ver -match '-') {
             Write-Host "Skipping Scoop manifest update for prerelease $tag"
@@ -146,7 +162,7 @@ jobs:
           $arm64Zip = "node-router-$tag-windows-arm64.zip"
           $x64Hash = (Get-FileHash -Algorithm SHA256 "release-assets\$x64Zip").Hash.ToLowerInvariant()
           $arm64Hash = (Get-FileHash -Algorithm SHA256 "release-assets\$arm64Zip").Hash.ToLowerInvariant()
-          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
           $manifestPath = 'bucket\node-router.json'
 
           git config user.name 'github-actions[bot]'
