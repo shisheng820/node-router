@@ -1,16 +1,16 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Self-contained Windows Node.js version manager and single-hop command router",
   "homepage": "https://github.com/shisheng820/node-router",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-x64.zip",
-      "hash": "92db27c4b688cf52c327fc77bd8c3e5a56cc0a5375f343d8306b0e23d1a8b838"
+      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.1/node-router-v0.2.1-windows-x64.zip",
+      "hash": "431d777d49b14aac5d90a8a56cae89ab7c93d9b6b1100467678a6758ec081548"
     },
     "arm64": {
-      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.0/node-router-v0.2.0-windows-arm64.zip",
-      "hash": "e445a6967c5c23f87b6c3abb47c065ebe403bf3ef39de6c0aabdcbef94989d3a"
+      "url": "https://github.com/shisheng820/node-router/releases/download/v0.2.1/node-router-v0.2.1-windows-arm64.zip",
+      "hash": "fb8f3d8ea40c9359f67a30262193ebd6a5dcf2370fccd41ef36d9f7ee6824f53"
     }
   },
   "post_install": [
