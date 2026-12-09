@@ -743,15 +743,27 @@ pub fn exact_installed_version(root: &Path, input: &str) -> Option<Version> {
         .map(|sdk| sdk.version)
 }
 
-/// If `input` requests an exact version whose directory exists under `versions\` but fails
-/// SDK integrity checks, return `(path, reason)` so errors explain the real cause.
-pub fn exact_incomplete_sdk_dir(root: &Path, input: &str) -> Option<(PathBuf, String)> {
+/// Explain why an exact local SDK cannot be used, without consulting any release index.
+pub fn exact_sdk_repair_hint(root: &Path, input: &str, include_incomplete: bool) -> Option<String> {
     let version = parse_exact_version_spec(input)?;
+    if !has_versions_dir(root).ok()? {
+        return None;
+    }
     let dir = install::sdk_dir(root, &version);
     fs::symlink_metadata(&dir).ok()?;
-    install::validate_sdk_dir(&dir)
-        .err()
-        .map(|err| (dir, err.to_string()))
+    let detail = match install::validate_sdk_dir(&dir) {
+        Err(err) if include_incomplete => format!("incomplete SDK at {} ({err})", dir.display()),
+        Ok(()) if !install::has_canonical_leaf_name(&dir).ok()? => {
+            format!(
+                "non-canonical SDK directory for v{version} at {}",
+                dir.display()
+            )
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{detail}; run `node-router repair {version}` to preserve it and install a clean copy"
+    ))
 }
 
 pub fn resolve_remote_with_releases(
@@ -805,20 +817,16 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
         return Ok(sdk);
     }
 
-    if !auto {
-        let trimmed = input.trim();
-        let mut msg = if let Some((dir, reason)) = exact_incomplete_sdk_dir(root, trimmed) {
-            let ver = parse_exact_version_spec(trimmed)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| trimmed.to_owned());
-            format!(
-                "Node.js {trimmed:?} (from {source_label}) has an incomplete SDK at {} ({reason}); run `node-router repair {ver}` to preserve it and install a clean copy",
-                dir.display()
-            )
-        } else {
-            format!(
+    let trimmed = input.trim();
+    // Preserve explicit auto-install for a missing/incomplete SDK, but a non-canonical
+    // directory needs an explicit repair even when auto-install is enabled.
+    let repair_hint = exact_sdk_repair_hint(root, trimmed, !auto);
+    if !auto || repair_hint.is_some() {
+        let mut msg = match repair_hint {
+            Some(hint) => format!("Node.js {trimmed:?} (from {source_label}): {hint}"),
+            None => format!(
                 "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
-            )
+            ),
         };
         if is_legacy_vfox_cache(root) {
             msg.push_str("\nhint: ");
@@ -1075,7 +1083,7 @@ mod tests {
                 .iter()
                 .any(|(p, r)| p.ends_with("v24.0.0") && r.contains("node.exe"))
         );
-        assert!(exact_incomplete_sdk_dir(&base, "22.23.5").is_some());
+        assert!(exact_sdk_repair_hint(&base, "22.23.5", true).is_some());
         assert!(exact_installed_version(&base, "22.23.5").is_none());
         let _ = fs::remove_dir_all(&base);
     }

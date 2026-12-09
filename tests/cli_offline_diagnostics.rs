@@ -382,3 +382,70 @@ fn incomplete_sdk_current_hints_repair() {
         res.stderr
     );
 }
+
+#[test]
+fn noncanonical_exact_sdk_reports_repair_before_remote_lookup() {
+    let f = Fixture::new();
+    f.sdk("22.23.5");
+    let sdk = f.root.join("versions/v22.23.5");
+    let tmp = f.root.join("versions/rename-temp");
+    let uppercase = f.root.join("versions/V22.23.5");
+    fs::rename(&sdk, &tmp).unwrap();
+    fs::rename(&tmp, &uppercase).unwrap();
+    fs::write(f.project.join(".node-version"), b"=22.23.5").unwrap();
+
+    for args in [
+        &["current"][..],
+        &["install", "=22.23.5"],
+        &["install", "--offline", "--default", "=22.23.5"],
+    ] {
+        let res = f.run(args);
+        assert!(!res.ok, "{args:?} unexpectedly succeeded");
+        assert!(
+            res.stderr.contains("non-canonical SDK"),
+            "{args:?}: {}",
+            res.stderr
+        );
+        assert!(
+            res.stderr.contains("node-router repair 22.23.5"),
+            "{args:?}: {}",
+            res.stderr
+        );
+        assert!(
+            !res.stderr.contains("NODE_ROUTE_MIRROR"),
+            "{args:?}: {}",
+            res.stderr
+        );
+    }
+
+    let shim = f.dir.join("node.exe");
+    fs::copy(&f.exe, &shim).unwrap();
+    for auto in ["0", "1"] {
+        let out = Command::new(&shim)
+            .arg("--version")
+            .current_dir(&f.project)
+            .env("NODE_ROUTE_ROOT", &f.root)
+            .env("NODE_ROUTE_VERSION", "=22.23.5")
+            .env_remove("NODE_ROUTE_DEFAULT")
+            .env("NODE_ROUTE_MIRROR", "invalid-mirror")
+            .env("NODE_ROUTE_AUTO_INSTALL", auto)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("non-canonical SDK"),
+            "auto={auto}: {stderr}"
+        );
+        assert!(
+            stderr.contains("node-router repair 22.23.5"),
+            "auto={auto}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("NODE_ROUTE_MIRROR"),
+            "auto={auto}: {stderr}"
+        );
+    }
+    assert_eq!(fs::read(uppercase.join("node.exe")).unwrap(), b"MZ");
+    assert!(!f.root.join("default").exists());
+}

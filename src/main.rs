@@ -1232,9 +1232,9 @@ fn run_cli_with_root(
 
             let (version, lts_name, remote_releases) = if offline {
                 let sdk = resolve::resolve_installed_only(&root, &spec)?.ok_or_else(|| {
-                        io::Error::other(format!(
+                        io::Error::other(resolve::exact_sdk_repair_hint(&root, &spec, true).unwrap_or_else(|| format!(
                             "no healthy installed SDK matches {spec:?}; offline mode cannot download. To install online, run `node-router install {spec:?}`"
-                        ))
+                        )))
                     })?;
                 eprintln!(
                     "node-router: reusing installed Node.js v{} at {} (offline)",
@@ -1249,6 +1249,9 @@ fn run_cli_with_root(
                 );
                 (local, None, None)
             } else {
+                if let Some(hint) = resolve::exact_sdk_repair_hint(&root, &spec, true) {
+                    return Err(io::Error::other(hint));
+                }
                 let (resolved, releases, lts) =
                     resolve::resolve_remote_with_releases(&root, &spec)?;
                 let outcome = install::install_version_with_status(&root, &resolved)?;
@@ -1695,16 +1698,9 @@ fn run_cli_with_root(
                 }
                 None => {
                     println!("Version : (not installed)");
-                    if let Some((dir, reason)) =
-                        resolve::exact_incomplete_sdk_dir(&root, &selection.spec)
+                    if let Some(hint) = resolve::exact_sdk_repair_hint(&root, &selection.spec, true)
                     {
-                        let ver = resolve::parse_exact_version_spec(&selection.spec)
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| selection.spec.trim().to_owned());
-                        eprintln!(
-                            "node-router: hint: incomplete SDK at {} ({reason}); run `node-router repair {ver}` to preserve it and install a clean copy",
-                            dir.display()
-                        );
+                        eprintln!("node-router: hint: {hint}");
                     } else {
                         eprintln!(
                             "node-router: hint: run `node-router install {}`",
