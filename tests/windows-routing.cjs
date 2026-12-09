@@ -111,12 +111,21 @@ try {
   fs.rmSync(path.join(bin, 'pnpx.exe'));
   assert.ok(doctor().includes('CMD PATH pnpx: not found'));
 
+  function assertRoutedPath(actual, expected) {
+    // Do not let realpath mask the verbatim spelling that breaks npm. Only
+    // normalize afterwards so the runner's short and long names compare equal.
+    assert.ok(path.isAbsolute(actual) && !actual.startsWith('\\\\?\\'), actual);
+    assert.equal(fs.realpathSync.native(actual), fs.realpathSync.native(expected));
+  }
   function checkProbe(name, args, add, expected, sdk, script) {
     const out = run(path.join(bin, name + '.exe'), args, add);
     const line = out.split(/\r?\n/).find(x => x.startsWith('ROUTE_PROBE '));
     assert.ok(line, out);
-    assert.deepEqual(JSON.parse(line.slice('ROUTE_PROBE '.length)), [...expected,
-      add.NODE_ROUTE_VERSION || envBase.NODE_ROUTE_VERSION, sdk, script]);
+    const fields = JSON.parse(line.slice('ROUTE_PROBE '.length));
+    assert.equal(fields.length, 5);
+    assert.deepEqual(fields.slice(0, 3), [...expected, add.NODE_ROUTE_VERSION || envBase.NODE_ROUTE_VERSION]);
+    assertRoutedPath(fields[3], sdk);
+    assertRoutedPath(fields[4], script);
   }
   const bundledScript = path.join(bundled, 'corepack.js');
   for (const [name, args, script] of [['corepack', [], bundledScript], ['node', [probe], probe],
@@ -131,7 +140,7 @@ try {
         assert.ok(line, out);
         const fields = JSON.parse(line.slice('ROUTE_PROBE '.length));
         assert.deepEqual(fields.slice(0, 3), [...values, envBase.NODE_ROUTE_VERSION]);
-        assert.equal(fields[4], script);
+        assertRoutedPath(fields[4], script);
       } else checkProbe(name, args, add, values, sdk22, script);
     }
   }
@@ -146,7 +155,7 @@ try {
   const npmRun = run(path.join(bin, 'npm.exe'), ['run', '--silent', 'probe'], viaAlias);
   const line = npmRun.split(/\r?\n/).find(x => x.startsWith('ROUTE_PROBE '));
   assert.ok(line, npmRun);
-  assert.equal(JSON.parse(line.slice('ROUTE_PROBE '.length))[4], bundledScript);
+  assertRoutedPath(JSON.parse(line.slice('ROUTE_PROBE '.length))[4], bundledScript);
   for (const name of ['npm', 'npx']) {
     const exe = path.join(bin, name + '.exe');
     assert.equal(run(exe, ['--version'], viaAlias), run(exe, ['--version']));
