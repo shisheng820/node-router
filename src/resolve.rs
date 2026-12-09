@@ -5,9 +5,10 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env, fs, io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +208,17 @@ fn decode_utf16(bytes: &[u8], little_endian: bool, path: &Path) -> io::Result<St
         .map_err(|err| io::Error::other(format!("invalid UTF-16 in {}: {err}", path.display())))
 }
 
-pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
+#[derive(Debug, Default)]
+pub struct InstalledScan {
+    pub installed: Vec<Version>,
+    pub incomplete: Vec<(PathBuf, String)>,
+}
+
+pub fn list_installed_scan(root: &Path) -> io::Result<InstalledScan> {
     let versions_dir = root.join("versions");
     let entries = match fs::read_dir(&versions_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(InstalledScan::default()),
         Err(err) => {
             return Err(io::Error::other(format!(
                 "failed to read {}: {err}",
@@ -219,7 +226,8 @@ pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
             )));
         }
     };
-    let mut versions = Vec::new();
+    let mut installed = Vec::new();
+    let mut incomplete = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
@@ -238,12 +246,34 @@ pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
         if name != format!("v{version}") {
             continue;
         }
-        if entry.path().join("node.exe").is_file() {
-            versions.push(version);
+        let path = entry.path();
+        match install::validate_sdk_dir(&path) {
+            Ok(()) => installed.push(version),
+            Err(err) => incomplete.push((path, err.to_string())),
         }
     }
-    versions.sort();
-    Ok(versions)
+    installed.sort();
+    incomplete.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(InstalledScan {
+        installed,
+        incomplete,
+    })
+}
+
+pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
+    list_installed_scan(root).map(|scan| scan.installed)
+}
+
+pub fn cached_releases_age_days(root: &Path) -> Option<u64> {
+    for path in cached_index_paths(root) {
+        if let Ok(meta) = fs::metadata(&path)
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = SystemTime::now().duration_since(modified)
+        {
+            return Some(age.as_secs() / 86_400);
+        }
+    }
+    None
 }
 
 fn cached_index_paths(root: &Path) -> Vec<PathBuf> {
@@ -309,6 +339,49 @@ pub fn latest_lts_release(releases: &[ReleaseEntry]) -> Option<&ReleaseEntry> {
         })
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, r)| r)
+}
+
+/// Highest downloadable Windows stable release on the exact same `major` line.
+pub fn latest_same_major_release(releases: &[ReleaseEntry], major: u64) -> Option<Version> {
+    let target = install::target_zip_key();
+    releases
+        .iter()
+        .filter_map(|entry| {
+            if !entry.has_file(target) {
+                return None;
+            }
+            let ver = entry.parsed_version()?;
+            (!ver.is_prerelease() && ver.major == major).then_some(ver)
+        })
+        .max()
+}
+
+/// For each installed major line (highest version per major), return `(installed, latest_remote)`
+/// whenever a newer stable Windows release exists on the **same major line** (never cross-major).
+pub fn same_major_updates(
+    installed: &[Version],
+    releases: &[ReleaseEntry],
+) -> Vec<(Version, Version)> {
+    let mut highest_by_major: BTreeMap<u64, Version> = BTreeMap::new();
+    for ver in installed {
+        highest_by_major
+            .entry(ver.major)
+            .and_modify(|cur| {
+                if ver > cur {
+                    *cur = ver.clone();
+                }
+            })
+            .or_insert_with(|| ver.clone());
+    }
+    let mut updates = Vec::new();
+    for (major, local) in highest_by_major.into_iter().rev() {
+        if let Some(remote) = latest_same_major_release(releases, major)
+            && remote > local
+        {
+            updates.push((local, remote));
+        }
+    }
+    updates
 }
 
 pub fn fetch_and_cache_releases(
@@ -436,27 +509,67 @@ pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<Res
     resolve_installed_with_cache(root, input, &installed, &mut cache)
 }
 
-/// If `input` requests a single exact SemVer version (e.g. `22.22.2`, `v22.22.2`,
-/// or `=22.22.2`) that is already installed locally, return it without a network lookup.
-pub fn exact_installed_version(root: &Path, input: &str) -> Option<Version> {
+/// Parse `input` if it specifies a single exact SemVer version (`22.23.5`, `v22.23.5`, `=22.23.5`).
+pub fn parse_exact_version_spec(input: &str) -> Option<Version> {
     let trimmed = input.trim();
     let stripped = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
-    let version = Version::parse(stripped).ok()?;
-    install::sdk_dir(root, &version)
-        .join("node.exe")
-        .is_file()
-        .then_some(version)
+    Version::parse(stripped).ok()
 }
 
-pub fn resolve_remote(root: &Path, input: &str) -> io::Result<Version> {
+/// Derive the default spec to persist on first install or `install --default`:
+/// - Exact version (`22.23.5`, `v22.23.5`, `=22.23.5`) -> exact resolved version (`22.23.5`)
+/// - Symbolic LTS/latest (`lts/*`, `lts/-1`, `lts/lithium`, `node`, `latest`) -> resolved major line (`26`)
+///   so default tracks security patches on that major line without cross-major jumps or runtime JSON reads
+/// - Explicit range (`22`, `^22.20`, `22.x`, etc.) -> trimmed range spec as requested
+pub fn derive_default_spec(input: &str, resolved: &Version) -> io::Result<String> {
+    let trimmed = input.trim();
+    let request = parse_request(trimmed)?;
+    if parse_exact_version_spec(trimmed).is_some() {
+        return Ok(resolved.to_string());
+    }
+    match request {
+        Request::Lts(_) | Request::Latest => Ok(resolved.major.to_string()),
+        Request::Range(_) => Ok(trimmed.to_owned()),
+    }
+}
+
+/// If `input` requests a single exact SemVer version (e.g. `22.22.2`, `v22.22.2`,
+/// or `=22.22.2`) that is already installed locally as a valid SDK, return it without a network lookup.
+pub fn exact_installed_version(root: &Path, input: &str) -> Option<Version> {
+    let version = parse_exact_version_spec(input)?;
+    let dir = install::sdk_dir(root, &version);
+    install::is_valid_sdk_dir(&dir).then_some(version)
+}
+
+/// If `input` requests an exact version whose directory exists under `versions\` but fails
+/// SDK integrity checks, return `(path, reason)` so errors explain the real cause.
+pub fn exact_incomplete_sdk_dir(root: &Path, input: &str) -> Option<(PathBuf, String)> {
+    let version = parse_exact_version_spec(input)?;
+    let dir = install::sdk_dir(root, &version);
+    fs::symlink_metadata(&dir).ok()?;
+    install::validate_sdk_dir(&dir)
+        .err()
+        .map(|err| (dir, err.to_string()))
+}
+
+pub fn resolve_remote_with_releases(
+    root: &Path,
+    input: &str,
+) -> io::Result<(Version, Vec<ReleaseEntry>, Option<String>)> {
     let request = parse_request(input)?;
     let releases = fetch_and_cache_releases(root, false)?;
-    find_matching_remote(&request, &releases).ok_or_else(|| {
+    let selected = find_matching_remote(&request, &releases).ok_or_else(|| {
         io::Error::other(format!(
             "no downloadable Windows ({}) Node.js release matches {input:?}",
             install::WIN_ARCH
         ))
-    })
+    })?;
+    let lts_name = releases
+        .iter()
+        .find(|r| r.parsed_version().as_ref() == Some(&selected))
+        .and_then(ReleaseEntry::lts_name)
+        .map(str::to_owned);
+    Ok((selected, releases, lts_name))
 }
 
 pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<ResolvedSdk> {
@@ -491,9 +604,16 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
 
     if !auto {
         let trimmed = input.trim();
-        let mut msg = format!(
-            "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
-        );
+        let mut msg = if let Some((dir, reason)) = exact_incomplete_sdk_dir(root, trimmed) {
+            format!(
+                "Node.js {trimmed:?} (from {source_label}) has an incomplete SDK at {} ({reason}); remove it and run `node-router install {trimmed}`",
+                dir.display()
+            )
+        } else {
+            format!(
+                "no installed Node.js matches {trimmed:?} (from {source_label}); run `node-router install {trimmed}` or set NODE_ROUTE_AUTO_INSTALL=1"
+            )
+        };
         if is_legacy_vfox_cache(root) {
             msg.push_str("\nhint: ");
             msg.push_str(&legacy_vfox_hint(root));
@@ -607,8 +727,7 @@ mod tests {
         let root = env::temp_dir().join(format!("node-router-test-cache-res-{}", process::id()));
         let _ = fs::remove_dir_all(&root);
         let sdk22 = install::sdk_dir(&root, &Version::new(22, 22, 2));
-        fs::create_dir_all(&sdk22).unwrap();
-        fs::write(sdk22.join("node.exe"), b"").unwrap();
+        install::write_fake_sdk(&sdk22);
 
         assert_eq!(
             exact_installed_version(&root, "22.22.2"),
@@ -708,30 +827,64 @@ mod tests {
         let base = env::temp_dir().join(format!("node-router-test-list-{}", process::id()));
         let _ = fs::remove_dir_all(&base);
         let versions = base.join("versions");
-        fs::create_dir_all(versions.join("v22.22.2")).unwrap();
-        fs::write(versions.join("v22.22.2").join("node.exe"), b"").unwrap();
-        fs::create_dir_all(versions.join("v20.19.0")).unwrap();
-        fs::write(versions.join("v20.19.0").join("node.exe"), b"").unwrap();
-        // Incomplete (no node.exe)
+        install::write_fake_sdk(&versions.join("v22.22.2"));
+        install::write_fake_sdk(&versions.join("v20.19.0"));
+        // Incomplete (empty dir)
         fs::create_dir_all(versions.join("v24.0.0")).unwrap();
+        // Incomplete (node.exe only, missing npm-cli.js / npx-cli.js)
+        fs::create_dir_all(versions.join("v22.23.5")).unwrap();
+        fs::write(versions.join("v22.23.5").join("node.exe"), b"MZ").unwrap();
         // Temp staging dir
-        fs::create_dir_all(versions.join(".tmp-v24.1.0-123")).unwrap();
-        fs::write(versions.join(".tmp-v24.1.0-123").join("node.exe"), b"").unwrap();
+        install::write_fake_sdk(&versions.join(".tmp-v24.1.0-123"));
         // Non-canonical directory names that Version::parse would otherwise normalize to v22.22.2
         for alias in ["vv22.22.2", "v 22.22.2", "v22.22.2+build.1"] {
-            fs::create_dir_all(versions.join(alias)).unwrap();
-            fs::write(versions.join(alias).join("node.exe"), b"").unwrap();
+            install::write_fake_sdk(&versions.join(alias));
         }
 
-        let list = list_installed(&base).unwrap();
+        let scan = list_installed_scan(&base).unwrap();
         assert_eq!(
-            list,
+            scan.installed,
             vec![
                 Version::parse("20.19.0").unwrap(),
                 Version::parse("22.22.2").unwrap(),
             ]
         );
+        assert_eq!(scan.incomplete.len(), 2);
+        assert!(
+            scan.incomplete
+                .iter()
+                .any(|(p, r)| p.ends_with("v22.23.5") && r.contains("npm-cli.js"))
+        );
+        assert!(
+            scan.incomplete
+                .iter()
+                .any(|(p, r)| p.ends_with("v24.0.0") && r.contains("node.exe"))
+        );
+        assert!(exact_incomplete_sdk_dir(&base, "22.23.5").is_some());
+        assert!(exact_installed_version(&base, "22.23.5").is_none());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn derives_default_spec_and_finds_same_major_updates_only() {
+        let v22 = Version::new(22, 23, 5);
+        let v26 = Version::new(26, 14, 0);
+        assert_eq!(derive_default_spec("22.23.5", &v22).unwrap(), "22.23.5");
+        assert_eq!(derive_default_spec("=v22.23.5", &v22).unwrap(), "22.23.5");
+        assert_eq!(derive_default_spec("22", &v22).unwrap(), "22");
+        assert_eq!(derive_default_spec("^22.20", &v22).unwrap(), "^22.20");
+        assert_eq!(derive_default_spec("lts/*", &v26).unwrap(), "26");
+        assert_eq!(derive_default_spec("lts/lithium", &v26).unwrap(), "26");
+        assert_eq!(derive_default_spec("lts/-1", &v22).unwrap(), "22");
+        assert_eq!(derive_default_spec("node", &v26).unwrap(), "26");
+
+        let releases = sample_releases();
+        // Installed 22.22.1 (behind 22.22.2) and 20.19.0 (latest on 20.x; must NOT suggest 22/24!)
+        let installed = vec![Version::new(20, 19, 0), Version::new(22, 22, 1)];
+        assert_eq!(
+            same_major_updates(&installed, &releases),
+            vec![(Version::new(22, 22, 1), Version::new(22, 22, 2))]
+        );
     }
 
     #[test]

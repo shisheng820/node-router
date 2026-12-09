@@ -1,4 +1,5 @@
 use crate::{semver::Version, sha256};
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs, io,
     os::windows::fs::MetadataExt,
@@ -337,6 +338,98 @@ pub fn create_managed_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+pub const INSTALL_RECEIPT_FILE: &str = ".node-router-install.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReceipt {
+    pub version: String,
+    pub arch: String,
+    pub archive: String,
+    pub sha256: String,
+    pub shasum_origin: String,
+    pub verified_by_official: bool,
+}
+
+fn validate_regular_file(path: &Path, label: &str) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing {label}"))
+        } else {
+            io::Error::other(format!("failed to inspect {label}: {err}"))
+        }
+    })?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!("non-regular {label}")));
+    }
+    Ok(())
+}
+
+/// Validate that `dir` is a regular (non-reparse-point) SDK directory containing
+/// regular `node.exe`, `npm-cli.js`, and `npx-cli.js` files.
+pub fn validate_sdk_dir(dir: &Path) -> io::Result<()> {
+    validate_managed_directory(dir)?;
+    validate_regular_file(&dir.join("node.exe"), "node.exe")?;
+    validate_regular_file(
+        &dir.join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js"),
+        r"node_modules\npm\bin\npm-cli.js",
+    )?;
+    validate_regular_file(
+        &dir.join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js"),
+        r"node_modules\npm\bin\npx-cli.js",
+    )?;
+    Ok(())
+}
+
+pub fn is_valid_sdk_dir(dir: &Path) -> bool {
+    validate_sdk_dir(dir).is_ok()
+}
+
+pub fn write_install_receipt(dir: &Path, receipt: &InstallReceipt) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(receipt)
+        .map_err(|err| io::Error::other(format!("failed to serialize install receipt: {err}")))?;
+    let mut data = json;
+    data.push(b'\n');
+    crate::win::write_config_atomic(&dir.join(INSTALL_RECEIPT_FILE), &data)
+}
+
+pub fn read_install_receipt(dir: &Path) -> io::Result<Option<InstallReceipt>> {
+    let path = dir.join(INSTALL_RECEIPT_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!(
+            "non-regular install receipt at {}",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(&path)?;
+    let receipt: InstallReceipt = serde_json::from_slice(&bytes).map_err(|err| {
+        io::Error::other(format!(
+            "invalid install receipt at {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(receipt))
+}
+
+#[cfg(test)]
+pub fn write_fake_sdk(dir: &Path) {
+    let npm_bin = dir.join("node_modules").join("npm").join("bin");
+    fs::create_dir_all(&npm_bin).unwrap();
+    fs::write(dir.join("node.exe"), b"MZ").unwrap();
+    fs::write(npm_bin.join("npm-cli.js"), b"// npm").unwrap();
+    fs::write(npm_bin.join("npx-cli.js"), b"// npx").unwrap();
+}
+
 fn create_staging(parent: &Path, name: &str) -> io::Result<PathBuf> {
     let pid = process::id();
     for attempt in 0..64u32 {
@@ -418,7 +511,7 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     let _lock = crate::win::open_lock(&locks_dir.join(format!("v{version}.lock")))?;
 
     let final_dir = sdk_dir(root, version);
-    if final_dir.join("node.exe").is_file() {
+    if is_valid_sdk_dir(&final_dir) {
         return Ok(InstallResult {
             dir: final_dir,
             already_installed: true,
@@ -426,8 +519,12 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     }
     match fs::symlink_metadata(&final_dir) {
         Ok(_) => {
+            let detail = validate_sdk_dir(&final_dir)
+                .err()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
             return Err(io::Error::other(format!(
-                "refusing to replace incomplete Node.js SDK at {}; move it aside and retry",
+                "refusing to replace incomplete Node.js SDK at {}{detail}; move it aside or remove it and retry",
                 final_dir.display()
             )));
         }
@@ -488,19 +585,21 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
     extract_zip(&zip_path, &staging.0)?;
 
     let extracted_dir = staging.0.join(&stem);
-    validate_managed_directory(&extracted_dir).map_err(|_| {
+    validate_sdk_dir(&extracted_dir).map_err(|err| {
         io::Error::other(format!(
-            "extracted archive is missing regular directory {stem}"
+            "extracted archive is incomplete or invalid ({stem}): {err}"
         ))
     })?;
-    let extracted_node = extracted_dir.join("node.exe");
-    let node_meta = fs::symlink_metadata(&extracted_node)
-        .map_err(|_| io::Error::other(format!("extracted archive is missing {stem}\\node.exe")))?;
-    if !node_meta.is_file() || node_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(format!(
-            "extracted archive has non-regular {stem}\\node.exe"
-        )));
-    }
+
+    let receipt = InstallReceipt {
+        version: version.to_string(),
+        arch: WIN_ARCH.to_owned(),
+        archive: archive_name.clone(),
+        sha256: actual_sha,
+        shasum_origin: shasum_base.clone(),
+        verified_by_official: !using_mirror_shasum || shasum_base == DEFAULT_MIRROR,
+    };
+    write_install_receipt(&extracted_dir, &receipt)?;
 
     crate::win::rename_with_retry(&extracted_dir, &final_dir).map_err(|err| {
         io::Error::other(format!(
@@ -798,5 +897,42 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  node-v22.22.2-
         assert!(!s1.exists() && !s2.exists() && !legacy_tmp.exists());
         assert!(other_ver.exists());
         assert_eq!(list_stale_staging_dirs(&root.0), vec![other_ver]);
+    }
+
+    #[test]
+    fn validate_sdk_dir_requires_npm_and_npx_and_receipt_roundtrips() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-sdk-valid-{}", process::id())),
+        );
+        let sdk = sdk_dir(&root.0, &Version::new(22, 23, 5));
+        fs::create_dir_all(&sdk).unwrap();
+        // Only node.exe without npm/npx must be treated as incomplete
+        fs::write(sdk.join("node.exe"), b"MZ").unwrap();
+        assert!(!is_valid_sdk_dir(&sdk));
+        let err = validate_sdk_dir(&sdk).unwrap_err();
+        assert!(err.to_string().contains("npm-cli.js"), "{err}");
+
+        // install_version must refuse to reuse a node.exe-only incomplete directory
+        let install_err = install_version(&root.0, &Version::new(22, 23, 5)).unwrap_err();
+        assert!(
+            install_err.to_string().contains("incomplete Node.js SDK"),
+            "{install_err}"
+        );
+
+        // Complete SDK passes validation and receipt roundtrips cleanly
+        write_fake_sdk(&sdk);
+        assert!(is_valid_sdk_dir(&sdk));
+        assert_eq!(read_install_receipt(&sdk).unwrap(), None);
+
+        let receipt = InstallReceipt {
+            version: "22.23.5".into(),
+            arch: WIN_ARCH.into(),
+            archive: format!("node-v22.23.5-win-{WIN_ARCH}.zip"),
+            sha256: "a".repeat(64),
+            shasum_origin: DEFAULT_MIRROR.into(),
+            verified_by_official: true,
+        };
+        write_install_receipt(&sdk, &receipt).unwrap();
+        assert_eq!(read_install_receipt(&sdk).unwrap(), Some(receipt));
     }
 }

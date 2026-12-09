@@ -9,6 +9,7 @@ mod win;
 
 use crate::semver::Version;
 use std::{
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fs, io,
@@ -46,7 +47,7 @@ struct VersionSelection {
 struct SetupReport {
     linked: usize,
     copied: usize,
-    renamed_busy: usize,
+    busy_files: Vec<String>,
     cleaned_old: usize,
 }
 
@@ -341,7 +342,12 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
         if let Some(path) = backup
             && fs::remove_file(&path).is_err()
         {
-            report.renamed_busy += 1;
+            let name = target
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            report.busy_files.push(name);
             if let Err(err) = move_to_setup_backup(&path, target, "old") {
                 eprintln!("node-router: retained backup at {}: {err}", path.display());
             }
@@ -411,32 +417,74 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         println!("[OK]   Data root   : {}", root.display());
     }
 
-    // 2. Installed versions (loaded once and reused below)
-    let installed_list = match resolve::list_installed(root) {
-        Ok(installed) if installed.is_empty() => {
-            println!(
-                "[FAIL] Installed   : none in {}",
-                root.join("versions").display()
-            );
-            println!("       Hint        : run `node-router install lts/*`");
-            failures += 1;
-            Some(installed)
-        }
-        Ok(installed) => {
-            let list: Vec<String> = installed.iter().rev().map(|v| format!("v{v}")).collect();
-            println!(
-                "[OK]   Installed   : {} ({})",
-                installed.len(),
-                list.join(", ")
-            );
-            Some(installed)
+    // 2. Installed versions & SDK integrity (loaded once and reused below)
+    let (installed_list, incomplete_sdks) = match resolve::list_installed_scan(root) {
+        Ok(scan) => {
+            if scan.installed.is_empty() {
+                println!(
+                    "[FAIL] Installed   : none in {}",
+                    root.join("versions").display()
+                );
+                println!("       Hint        : run `node-router install lts/*`");
+                failures += 1;
+            } else {
+                let list: Vec<String> = scan
+                    .installed
+                    .iter()
+                    .rev()
+                    .map(|v| format!("v{v}"))
+                    .collect();
+                println!(
+                    "[OK]   Installed   : {} ({})",
+                    scan.installed.len(),
+                    list.join(", ")
+                );
+            }
+            (Some(scan.installed), scan.incomplete)
         }
         Err(err) => {
             println!("[FAIL] Installed   : {err}");
             failures += 1;
-            None
+            (None, Vec::new())
         }
     };
+
+    for (dir, reason) in &incomplete_sdks {
+        println!(
+            "[WARN] SDK health  : incomplete SDK at {} ({reason})",
+            dir.display()
+        );
+        println!("       Hint        : remove the directory and reinstall that version");
+        warnings += 1;
+    }
+
+    let mut untracked_sdks = Vec::new();
+    if let Some(installed) = &installed_list {
+        for ver in installed.iter().rev() {
+            let dir = install::sdk_dir(root, ver);
+            match install::read_install_receipt(&dir) {
+                Ok(Some(receipt)) if !receipt.verified_by_official => {
+                    println!(
+                        "[WARN] Provenance  : v{ver} checksum was verified by mirror ({}) instead of official nodejs.org",
+                        receipt.shasum_origin
+                    );
+                    warnings += 1;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => untracked_sdks.push(format!("v{ver}")),
+                Err(err) => {
+                    println!("[WARN] Provenance  : v{ver} receipt invalid ({err})");
+                    warnings += 1;
+                }
+            }
+        }
+    }
+    if !untracked_sdks.is_empty() {
+        println!(
+            "[NOTE] Provenance  : {} without install receipt (pre-v0.2.1 or manually placed)",
+            untracked_sdks.join(", ")
+        );
+    }
 
     let stale_staging = install::list_stale_staging_dirs(root);
     if !stale_staging.is_empty() {
@@ -450,6 +498,8 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
 
     let mut releases_cache = None;
     let installed_slice = installed_list.as_deref().unwrap_or(&[]);
+    let mut default_resolved: Option<(VersionSelection, Version)> = None;
+    let mut current_resolved: Option<(VersionSelection, Version)> = None;
 
     // 3. Default version & resolvability
     match read_default_selection(root) {
@@ -464,6 +514,7 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
                     "[OK]   Default     : {} ({}) -> v{}",
                     def.spec, def.source, sdk.version
                 );
+                default_resolved = Some((def, sdk.version));
             }
             Ok(None) => {
                 println!(
@@ -509,6 +560,7 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
                         "[OK]   Current dir : {} ({}) -> v{}",
                         sel.spec, sel.source, sdk.version
                     );
+                    current_resolved = Some((sel, sdk.version));
                 }
                 Ok(None) => {
                     println!(
@@ -532,11 +584,61 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         }
     }
 
-    // 5. Cached LTS release index (reusing cache if already loaded above)
+    // 5. Cached LTS release index & same-major patch freshness (reusing cache if already loaded)
+    const STALE_INDEX_DAYS: u64 = 14;
     let cached_releases = releases_cache.unwrap_or_else(|| resolve::load_cached_releases(root));
-    match cached_releases {
+    match &cached_releases {
         Ok(releases) => {
-            println!("[OK]   LTS index   : {} releases cached", releases.len());
+            if let Some(days) = resolve::cached_releases_age_days(root)
+                && days >= STALE_INDEX_DAYS
+            {
+                println!(
+                    "[WARN] LTS index   : {} releases cached ({days} days old; security/LTS data may be stale)",
+                    releases.len()
+                );
+                println!("       Hint        : run `node-router refresh`");
+                warnings += 1;
+            } else {
+                println!("[OK]   LTS index   : {} releases cached", releases.len());
+            }
+
+            if let Some((def, def_ver)) = &default_resolved
+                && let Some(latest) = resolve::latest_same_major_release(releases, def_ver.major)
+                && latest > *def_ver
+            {
+                println!(
+                    "[WARN] Updates     : default v{def_ver} is behind cached v{latest} (same major)"
+                );
+                if resolve::parse_exact_version_spec(&def.spec).is_some() {
+                    println!(
+                        "       Hint        : run `node-router install {}` and `node-router default {}`",
+                        def_ver.major, def_ver.major
+                    );
+                } else {
+                    println!(
+                        "       Hint        : run `node-router install {}`",
+                        def_ver.major
+                    );
+                }
+                warnings += 1;
+            }
+            if let Some((sel, cur_ver)) = &current_resolved
+                && default_resolved
+                    .as_ref()
+                    .is_none_or(|(_, dv)| dv != cur_ver)
+                && let Some(latest) = resolve::latest_same_major_release(releases, cur_ver.major)
+                && latest > *cur_ver
+            {
+                println!(
+                    "[WARN] Updates     : current dir v{cur_ver} ({}) is behind cached v{latest} (same major)",
+                    sel.source
+                );
+                println!(
+                    "       Hint        : run `node-router install {}`",
+                    cur_ver.major
+                );
+                warnings += 1;
+            }
         }
         Err(err) => {
             let msg = err.to_string();
@@ -658,6 +760,37 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         println!(
             "[OK]   Corepack    : using SDK-bundled Corepack (Node 25+ needs standalone dist)"
         );
+    }
+
+    // 8. Active security / routing environment overrides (shown only when set)
+    if install::allow_insecure_http() {
+        println!(
+            "[WARN] Security    : NODE_ROUTE_ALLOW_INSECURE_HTTP=1 allows plain http:// mirror"
+        );
+        warnings += 1;
+    }
+    if env::var("NODE_ROUTE_SHASUM_FROM_MIRROR").is_ok_and(|v| v.trim() == "1") {
+        println!(
+            "[WARN] Security    : NODE_ROUTE_SHASUM_FROM_MIRROR=1 trusts mirror SHASUMS256.txt instead of official nodejs.org"
+        );
+        warnings += 1;
+    }
+    let mut env_flags = Vec::new();
+    for key in [
+        "NODE_ROUTE_VERSION",
+        "NODE_ROUTE_DEFAULT",
+        "NODE_ROUTE_MIRROR",
+        "NODE_ROUTE_AUTO_INSTALL",
+    ] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && (key != "NODE_ROUTE_AUTO_INSTALL" || trimmed == "1") {
+                env_flags.push(format!("{key}={trimmed}"));
+            }
+        }
+    }
+    if !env_flags.is_empty() {
+        println!("[OK]   Env flags   : {}", env_flags.join(", "));
     }
 
     println!("----------------------------------------");
@@ -914,6 +1047,105 @@ fn ensure_no_extra_args(
     Ok(())
 }
 
+fn format_default_set_message(
+    default_spec: &str,
+    requested_spec: &str,
+    resolved: &Version,
+    lts_name: Option<&str>,
+) -> String {
+    if default_spec != requested_spec.trim() && default_spec != resolved.to_string() {
+        match lts_name {
+            Some(name) => format!(
+                "set default Node.js to {default_spec} (from {} -> v{resolved} {name})",
+                requested_spec.trim()
+            ),
+            None => format!(
+                "set default Node.js to {default_spec} (from {} -> v{resolved})",
+                requested_spec.trim()
+            ),
+        }
+    } else if default_spec != resolved.to_string() {
+        format!("set default Node.js to {default_spec} (currently -> v{resolved})")
+    } else {
+        format!("set default Node.js to {default_spec}")
+    }
+}
+
+fn note_shell_version_override(expected: Option<&Version>) {
+    if let Ok(override_ver) = env::var("NODE_ROUTE_VERSION") {
+        let trimmed = override_ver.trim();
+        if !trimmed.is_empty() && expected.is_none_or(|v| trimmed != v.to_string()) {
+            eprintln!(
+                "node-router: note: NODE_ROUTE_VERSION={trimmed:?} is set in this shell and takes precedence over default"
+            );
+        }
+    }
+}
+
+fn check_uninstall_default_guard(
+    root: &Path,
+    version: &Version,
+    force: bool,
+) -> io::Result<(Option<VersionSelection>, Option<Version>, Option<Version>)> {
+    let installed = resolve::list_installed(root)?;
+    let remaining: Vec<Version> = installed
+        .iter()
+        .filter(|v| *v != version)
+        .cloned()
+        .collect();
+    let default_sel = match read_default_selection(root) {
+        Ok(sel) => sel,
+        Err(err) => {
+            eprintln!("node-router: warning: invalid default configuration: {err}");
+            return Ok((None, None, None));
+        }
+    };
+    let Some(def) = default_sel else {
+        return Ok((None, None, None));
+    };
+
+    let mut releases_cache = None;
+    let before =
+        resolve::resolve_installed_with_cache(root, &def.spec, &installed, &mut releases_cache);
+    let after =
+        resolve::resolve_installed_with_cache(root, &def.spec, &remaining, &mut releases_cache);
+
+    match (before, after) {
+        (Ok(Some(before_sdk)), Ok(None)) if before_sdk.version == *version => {
+            if !force {
+                let suggestion = if let Some(alt) = remaining.last() {
+                    format!("run `node-router default {alt}` first or pass --force")
+                } else {
+                    "install another version first or pass --force".to_owned()
+                };
+                return Err(io::Error::other(format!(
+                    "refusing to uninstall v{version} because it is the only installed version matching default {:?} ({}); {suggestion}",
+                    def.spec, def.source
+                )));
+            }
+            Ok((Some(def), Some(before_sdk.version), None))
+        }
+        (Ok(before_opt), Ok(after_opt)) => Ok((
+            Some(def),
+            before_opt.map(|s| s.version),
+            after_opt.map(|s| s.version),
+        )),
+        (Err(err), _) | (_, Err(err)) => {
+            if !force {
+                return Err(io::Error::other(format!(
+                    "cannot verify whether default {:?} ({}) still matches another installed version ({err}); run `node-router refresh` or pass --force",
+                    def.spec, def.source
+                )));
+            }
+            eprintln!(
+                "node-router: note: could not verify default {:?} ({}): {err}",
+                def.spec, def.source
+            );
+            Ok((Some(def), None, None))
+        }
+    }
+}
+
 fn run_cli(args: impl Iterator<Item = OsString>) -> io::Result<i32> {
     run_cli_with_root(args, resolve_root)
 }
@@ -938,87 +1170,198 @@ fn run_cli_with_root(
             Ok(0)
         }
         "install" | "i" => {
-            let spec = match args.next() {
-                Some(arg) => {
-                    let s = arg.to_string_lossy();
-                    if s == "-h" || s == "--help" {
-                        println!("Usage: node-router install [<spec>]");
-                        return Ok(0);
-                    }
-                    ensure_no_extra_args(args, "node-router install [<spec>]", true)?;
-                    s.trim().to_owned()
+            let mut set_default = false;
+            let mut raw_spec: Option<String> = None;
+            for arg in args {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router install [--default] [<spec>]");
+                    return Ok(0);
+                } else if s == "--default" || s == "-d" {
+                    set_default = true;
+                } else if s.starts_with('-') {
+                    return Err(io::Error::other(format!(
+                        "unknown option {s:?}; usage: node-router install [--default] [<spec>]"
+                    )));
+                } else if raw_spec.is_none() {
+                    raw_spec = Some(s.trim().to_owned());
+                } else {
+                    return Err(io::Error::other(format!(
+                        "unexpected argument {s:?}; usage: node-router install [--default] [<spec>] (quote version ranges containing spaces)"
+                    )));
                 }
+            }
+            let spec = match raw_spec {
+                Some(s) => s,
                 None => {
                     let cwd = env::current_dir()?;
-                    find_project_version(&cwd)?
-                        .ok_or_else(|| {
-                            io::Error::other(
-                                "no version argument given and no .node-version or .nvmrc found",
-                            )
-                        })?
-                        .spec
+                    let found = find_project_version(&cwd)?.ok_or_else(|| {
+                        io::Error::other(
+                            "no version argument given and no .node-version or .nvmrc found",
+                        )
+                    })?;
+                    eprintln!("node-router: using {:?} from {}", found.spec, found.source);
+                    found.spec
                 }
             };
             let root = get_root()?;
-            let version = if let Some(local) = resolve::exact_installed_version(&root, &spec) {
-                eprintln!(
-                    "node-router: Node.js v{local} is already installed at {}",
-                    install::sdk_dir(&root, &local).display()
-                );
-                local
-            } else {
-                let resolved = resolve::resolve_remote(&root, &spec)?;
-                let outcome = install::install_version_with_status(&root, &resolved)?;
-                if outcome.already_installed {
+            let before_default_sel = read_default_selection(&root).ok().flatten();
+            let before_default_ver = before_default_sel.as_ref().and_then(|sel| {
+                resolve::resolve_installed_only(&root, &sel.spec)
+                    .ok()
+                    .flatten()
+                    .map(|sdk| sdk.version)
+            });
+
+            let (version, lts_name, remote_releases) =
+                if let Some(local) = resolve::exact_installed_version(&root, &spec) {
                     eprintln!(
-                        "node-router: Node.js v{resolved} is already installed at {}",
-                        outcome.dir.display()
+                        "node-router: Node.js v{local} is already installed at {}",
+                        install::sdk_dir(&root, &local).display()
+                    );
+                    (local, None, None)
+                } else {
+                    let (resolved, releases, lts) =
+                        resolve::resolve_remote_with_releases(&root, &spec)?;
+                    let outcome = install::install_version_with_status(&root, &resolved)?;
+                    if outcome.already_installed {
+                        eprintln!(
+                            "node-router: Node.js v{resolved} is already installed at {}",
+                            outcome.dir.display()
+                        );
+                    }
+                    (resolved, lts, Some(releases))
+                };
+
+            if let Some(releases) = remote_releases.as_deref()
+                && let Some(latest) = resolve::latest_same_major_release(releases, version.major)
+                && latest > version
+            {
+                eprintln!(
+                    "node-router: note: newer {}.x release v{latest} is available; run `node-router install {}` to get latest security fixes",
+                    version.major, version.major
+                );
+            }
+
+            let derived_default = resolve::derive_default_spec(&spec, &version)?;
+            let has_env_default = env::var("NODE_ROUTE_DEFAULT")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+
+            if set_default {
+                write_default_file(&root, &derived_default)?;
+                eprintln!(
+                    "node-router: {}",
+                    format_default_set_message(
+                        &derived_default,
+                        &spec,
+                        &version,
+                        lts_name.as_deref()
+                    )
+                );
+                if has_env_default && let Ok(env_default) = env::var("NODE_ROUTE_DEFAULT") {
+                    eprintln!(
+                        "node-router: note: NODE_ROUTE_DEFAULT={:?} is set in this shell and overrides {}",
+                        env_default.trim(),
+                        root.join("default").display()
                     );
                 }
-                resolved
-            };
-            if env::var("NODE_ROUTE_DEFAULT")
-                .map(|v| v.trim().is_empty())
-                .unwrap_or(true)
-                && init_default_file_if_absent(&root, &version.to_string())?
-            {
-                eprintln!("node-router: set default Node.js to {version}");
+                note_shell_version_override(Some(&version));
+            } else if !has_env_default && init_default_file_if_absent(&root, &derived_default)? {
+                eprintln!(
+                    "node-router: {}",
+                    format_default_set_message(
+                        &derived_default,
+                        &spec,
+                        &version,
+                        lts_name.as_deref()
+                    )
+                );
+                note_shell_version_override(Some(&version));
+            } else if let Some(def) = before_default_sel {
+                let after_default_ver = resolve::resolve_installed_only(&root, &def.spec)
+                    .ok()
+                    .flatten()
+                    .map(|sdk| sdk.version);
+                if after_default_ver != before_default_ver {
+                    if let Some(after_ver) = &after_default_ver {
+                        match &before_default_ver {
+                            Some(before_ver) => eprintln!(
+                                "node-router: default ({}) now resolves to v{after_ver} (was v{before_ver})",
+                                def.spec
+                            ),
+                            None => eprintln!(
+                                "node-router: default ({}) now resolves to v{after_ver}",
+                                def.spec
+                            ),
+                        }
+                        note_shell_version_override(Some(after_ver));
+                    }
+                } else if let Some(def_ver) = &after_default_ver
+                    && def_ver.major == version.major
+                    && version > *def_ver
+                {
+                    eprintln!(
+                        "node-router: note: default is still pinned to {} (v{def_ver}); run `node-router default {}` to track {}.x or `node-router default {version}` to switch",
+                        def.spec, version.major, version.major
+                    );
+                }
             }
             Ok(0)
         }
         "uninstall" | "rm" | "remove" => {
-            let raw = args
-                .next()
-                .ok_or_else(|| io::Error::other("usage: node-router uninstall <exact-version>"))?;
-            let raw_str = raw.to_string_lossy();
-            if raw_str == "-h" || raw_str == "--help" {
-                println!("Usage: node-router uninstall <exact-version>");
-                return Ok(0);
+            let mut force = false;
+            let mut raw_ver: Option<String> = None;
+            for arg in args {
+                let s = arg.to_string_lossy();
+                if s == "-h" || s == "--help" {
+                    println!("Usage: node-router uninstall [--force] <exact-version>");
+                    return Ok(0);
+                } else if s == "--force" || s == "-f" {
+                    force = true;
+                } else if s.starts_with('-') {
+                    return Err(io::Error::other(format!(
+                        "unknown option {s:?}; usage: node-router uninstall [--force] <exact-version>"
+                    )));
+                } else if raw_ver.is_none() {
+                    raw_ver = Some(s.into_owned());
+                } else {
+                    return Err(io::Error::other(format!(
+                        "unexpected argument {s:?}; usage: node-router uninstall [--force] <exact-version>"
+                    )));
+                }
             }
-            ensure_no_extra_args(args, "node-router uninstall <exact-version>", false)?;
+            let raw_str = raw_ver.ok_or_else(|| {
+                io::Error::other("usage: node-router uninstall [--force] <exact-version>")
+            })?;
             let version = Version::parse(&raw_str).map_err(io::Error::other)?;
             let root = get_root()?;
+            let (def_sel, before_default, after_default) =
+                check_uninstall_default_guard(&root, &version, force)?;
             install::uninstall_version(&root, &version)?;
             println!("Uninstalled Node.js v{version}");
-            match read_default_selection(&root) {
-                Ok(Some(def)) => match resolve::resolve_installed_only(&root, &def.spec) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
+            if let Some(def) = def_sel
+                && before_default.as_ref() == Some(&version)
+            {
+                match after_default {
+                    Some(fallback) if fallback < version => {
                         eprintln!(
-                            "node-router: warning: default {:?} ({}) no longer matches an installed version",
-                            def.spec, def.source
+                            "node-router: warning: default ({}) now falls back to older v{fallback} (was v{version})",
+                            def.spec
                         );
                     }
-                    Err(err) => {
+                    Some(next) => {
                         eprintln!(
-                            "node-router: note: could not verify default {:?} ({}): {err}",
-                            def.spec, def.source
+                            "node-router: note: default ({}) now resolves to v{next} (was v{version})",
+                            def.spec
                         );
                     }
-                },
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("node-router: warning: invalid default configuration: {err}");
+                    None => {
+                        eprintln!(
+                            "node-router: warning: default {:?} ({}) no longer matches an installed version; run `node-router default <version>` or `node-router install {}`",
+                            def.spec, def.source, def.spec
+                        );
+                    }
                 }
             }
             Ok(0)
@@ -1035,12 +1378,22 @@ fn run_cli_with_root(
                 )));
             }
             let root = get_root()?;
-            let installed = resolve::list_installed(&root)?;
+            let scan = resolve::list_installed_scan(&root)?;
+            let installed = scan.installed;
+            let incomplete = scan.incomplete;
             if installed.is_empty() {
                 println!(
                     "No Node.js versions installed in {}",
                     root.join("versions").display()
                 );
+                if !incomplete.is_empty() {
+                    let plural = if incomplete.len() == 1 { "y" } else { "ies" };
+                    eprintln!(
+                        "node-router: note: {} incomplete SDK director{plural} ignored in {}; run `node-router doctor` for details",
+                        incomplete.len(),
+                        root.join("versions").display()
+                    );
+                }
                 if resolve::is_legacy_vfox_cache(&root) {
                     eprintln!("node-router: hint: {}", resolve::legacy_vfox_hint(&root));
                 }
@@ -1048,9 +1401,9 @@ fn run_cli_with_root(
             }
             let cwd = env::current_dir().ok();
             let mut releases_cache = None;
-            let active = cwd
-                .as_deref()
-                .and_then(|d| select_version(d, &root).ok())
+            let active_sel = cwd.as_deref().and_then(|d| select_version(d, &root).ok());
+            let active = active_sel
+                .as_ref()
                 .and_then(|sel| {
                     resolve::resolve_installed_with_cache(
                         &root,
@@ -1077,19 +1430,68 @@ fn run_cli_with_root(
                 })
                 .map(|r| r.version);
 
+            // Opportunistically read local node-releases.json for same-major patch update hints (never network).
+            let cached_releases = releases_cache
+                .unwrap_or_else(|| resolve::load_cached_releases(&root))
+                .ok();
+            let mut highest_by_major: HashMap<u64, &Version> = HashMap::new();
+            for v in &installed {
+                highest_by_major
+                    .entry(v.major)
+                    .and_modify(|cur| {
+                        if v > *cur {
+                            *cur = v;
+                        }
+                    })
+                    .or_insert(v);
+            }
+
             for v in installed.iter().rev() {
                 let mut tags = Vec::new();
-                if active.as_ref() == Some(v) {
+                let is_active = active.as_ref() == Some(v);
+                let is_default = default_ver.as_ref() == Some(v);
+                if is_active {
                     tags.push("active");
                 }
-                if default_ver.as_ref() == Some(v) {
+                if is_default {
                     tags.push("default");
                 }
-                if tags.is_empty() {
-                    println!("  v{v}");
-                } else {
-                    println!("* v{v} ({})", tags.join(", "));
+                let highest_local = highest_by_major.get(&v.major).copied();
+                let mut hint = String::new();
+                if highest_local == Some(v) {
+                    if let Some(releases) = cached_releases.as_deref()
+                        && let Some(latest) = resolve::latest_same_major_release(releases, v.major)
+                        && latest > *v
+                    {
+                        hint = format!("  [update: v{latest}]");
+                    }
+                } else if (is_active || is_default)
+                    && let Some(hl) = highest_local
+                    && hl > v
+                {
+                    hint = format!("  [v{hl} installed]");
                 }
+                if tags.is_empty() {
+                    println!("  v{v}{hint}");
+                } else {
+                    println!("* v{v} ({}){hint}", tags.join(", "));
+                }
+            }
+            if active.is_none()
+                && let Some(sel) = active_sel
+            {
+                eprintln!(
+                    "node-router: note: current directory requests {:?} ({}), which is not installed",
+                    sel.spec, sel.source
+                );
+            }
+            if !incomplete.is_empty() {
+                let plural = if incomplete.len() == 1 { "y" } else { "ies" };
+                eprintln!(
+                    "node-router: note: {} incomplete SDK director{plural} ignored in {}; run `node-router doctor` for details",
+                    incomplete.len(),
+                    root.join("versions").display()
+                );
             }
             Ok(0)
         }
@@ -1102,15 +1504,24 @@ fn run_cli_with_root(
                 }
                 ensure_no_extra_args(args, "node-router default [<spec>]", true)?;
                 let spec = s.trim().to_owned();
-                resolve::parse_request(&spec)?;
+                let req = resolve::parse_request(&spec)?;
                 let root = get_root()?;
                 write_default_file(&root, &spec)?;
-                match resolve::resolve_installed_only(&root, &spec) {
+                let installed = resolve::list_installed(&root)?;
+                let mut releases_cache = None;
+                let mut resolved_ver = None;
+                match resolve::resolve_installed_with_cache(
+                    &root,
+                    &spec,
+                    &installed,
+                    &mut releases_cache,
+                ) {
                     Ok(Some(sdk)) => {
                         println!(
                             "Default Node.js set to {spec} (currently -> v{})",
                             sdk.version
                         );
+                        resolved_ver = Some(sdk.version);
                     }
                     Ok(None) => {
                         println!("Default Node.js set to {spec}");
@@ -1123,6 +1534,36 @@ fn run_cli_with_root(
                         eprintln!("node-router: note: {err}");
                     }
                 }
+                if matches!(req, resolve::Request::Lts(resolve::LtsTarget::Any)) {
+                    eprintln!(
+                        "node-router: note: \"lts/*\" tracks the latest LTS major line and requires node-releases.json; use a major version like \"22\" to stay on one major line"
+                    );
+                }
+                if let Some(ver) = &resolved_ver {
+                    let highest_local = installed
+                        .iter()
+                        .filter(|v| v.major == ver.major)
+                        .max()
+                        .cloned();
+                    if let Some(hl) = highest_local
+                        && hl > *ver
+                    {
+                        eprintln!(
+                            "node-router: note: newer {}.x version v{hl} is already installed; run `node-router default {}` to track {}.x",
+                            ver.major, ver.major, ver.major
+                        );
+                    } else if let Ok(releases) =
+                        releases_cache.unwrap_or_else(|| resolve::load_cached_releases(&root))
+                        && let Some(latest) =
+                            resolve::latest_same_major_release(&releases, ver.major)
+                        && latest > *ver
+                    {
+                        eprintln!(
+                            "node-router: note: newer {}.x release v{latest} is available; run `node-router install {}`",
+                            ver.major, ver.major
+                        );
+                    }
+                }
                 if let Ok(env_default) = env::var("NODE_ROUTE_DEFAULT")
                     && !env_default.trim().is_empty()
                 {
@@ -1132,10 +1573,23 @@ fn run_cli_with_root(
                         root.join("default").display()
                     );
                 }
+                note_shell_version_override(resolved_ver.as_ref());
             } else {
                 let root = get_root()?;
                 match read_default_selection(&root)? {
-                    Some(def) => println!("{} ({})", def.spec, def.source),
+                    Some(def) => match resolve::resolve_installed_only(&root, &def.spec) {
+                        Ok(Some(sdk)) => {
+                            println!("{} ({}) -> v{}", def.spec, def.source, sdk.version);
+                        }
+                        Ok(None) => {
+                            println!("{} ({}) -> (not installed)", def.spec, def.source);
+                            eprintln!("node-router: hint: run `node-router install {}`", def.spec);
+                        }
+                        Err(err) => {
+                            println!("{} ({})", def.spec, def.source);
+                            eprintln!("node-router: note: {err}");
+                        }
+                    },
                     None => println!("(no default configured)"),
                 }
             }
@@ -1165,6 +1619,20 @@ fn run_cli_with_root(
                 }
                 None => {
                     println!("Version : (not installed)");
+                    if let Some((dir, reason)) =
+                        resolve::exact_incomplete_sdk_dir(&root, &selection.spec)
+                    {
+                        eprintln!(
+                            "node-router: hint: incomplete SDK at {} ({reason}); remove it and run `node-router install {}`",
+                            dir.display(),
+                            selection.spec.trim()
+                        );
+                    } else {
+                        eprintln!(
+                            "node-router: hint: run `node-router install {}`",
+                            selection.spec.trim()
+                        );
+                    }
                     return Ok(1);
                 }
             }
@@ -1191,6 +1659,18 @@ fn run_cli_with_root(
                 root.join("node-releases.json").display(),
                 releases.len()
             );
+            if let Ok(installed) = resolve::list_installed(&root) {
+                let updates = resolve::same_major_updates(&installed, &releases);
+                if !updates.is_empty() {
+                    println!("Updates available (same major):");
+                    for (local, remote) in updates {
+                        println!(
+                            "  {}.x: v{local} -> v{remote}  (run `node-router install {}`)",
+                            local.major, local.major
+                        );
+                    }
+                }
+            }
             Ok(0)
         }
         "doctor" => {
@@ -1250,10 +1730,11 @@ fn run_cli_with_root(
                 report.linked,
                 report.copied
             );
-            if report.renamed_busy > 0 {
+            if !report.busy_files.is_empty() {
                 println!(
-                    "Note: {} replaced file(s) still have backups; Node Router backups are cleaned by later setup runs once available.",
-                    report.renamed_busy
+                    "Note: {} busy shim(s) retained as .old.* backup ({}); close processes using them and rerun `node-router setup` to clean up.",
+                    report.busy_files.len(),
+                    report.busy_files.join(", ")
                 );
             }
             if report.cleaned_old > 0 {
@@ -1326,8 +1807,8 @@ fn print_help(root: Option<&Path>) {
 node-router {ver} - Self-contained Windows Node.js version manager & router
 
 USAGE:
-  node-router install [<spec>]             Download, verify SHA-256, and install Node.js
-  node-router uninstall <version>          Remove an installed Node.js version
+  node-router install [--default] [<spec>] Download, verify SHA-256, and install Node.js
+  node-router uninstall [--force] <ver>    Remove an installed Node.js version
   node-router list                         List installed Node.js versions (alias: ls)
   node-router default [<spec>]             Show or set the default version spec
   node-router current                      Show resolved Node.js version for current directory
@@ -1974,8 +2455,7 @@ mod tests {
         let root = env::temp_dir().join(format!("node-router-test-install-hit-{}", process::id()));
         let _ = fs::remove_dir_all(&root);
         let sdk = install::sdk_dir(&root, &Version::new(22, 22, 2));
-        fs::create_dir_all(&sdk).unwrap();
-        fs::write(sdk.join("node.exe"), b"MZ").unwrap();
+        install::write_fake_sdk(&sdk);
 
         let code = run_cli_with_root(
             [OsString::from("install"), OsString::from("22.22.2")].into_iter(),
@@ -1992,6 +2472,141 @@ mod tests {
                 "22.22.2\n"
             );
         }
+
+        // Installing a newer exact version with --default updates `<root>\default`
+        let sdk2 = install::sdk_dir(&root, &Version::new(22, 23, 5));
+        install::write_fake_sdk(&sdk2);
+        let code2 = run_cli_with_root(
+            [
+                OsString::from("install"),
+                OsString::from("--default"),
+                OsString::from("22.23.5"),
+            ]
+            .into_iter(),
+            || Ok(root.clone()),
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(
+            fs::read_to_string(root.join("default")).unwrap(),
+            "22.23.5\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_guards_default_unless_forced_or_another_version_matches() {
+        let root = env::temp_dir().join(format!(
+            "node-router-test-uninstall-guard-{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sdk22_old = install::sdk_dir(&root, &Version::new(22, 22, 2));
+        let sdk22_new = install::sdk_dir(&root, &Version::new(22, 23, 5));
+        install::write_fake_sdk(&sdk22_old);
+        install::write_fake_sdk(&sdk22_new);
+        write_default_file(&root, "22.23.5").unwrap();
+
+        // Uninstalling the sole default match must fail without --force
+        let err = run_cli_with_root(
+            [OsString::from("uninstall"), OsString::from("22.23.5")].into_iter(),
+            || Ok(root.clone()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to uninstall"), "{err}");
+        assert!(sdk22_new.exists());
+
+        // Switching default to range `22` allows uninstalling 22.23.5 because 22.22.2 still matches
+        write_default_file(&root, "22").unwrap();
+        assert_eq!(
+            run_cli_with_root(
+                [OsString::from("uninstall"), OsString::from("22.23.5")].into_iter(),
+                || Ok(root.clone()),
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!sdk22_new.exists());
+
+        // Now 22.22.2 is the last remaining match for `22` -> refused without --force
+        let err2 = run_cli_with_root(
+            [OsString::from("uninstall"), OsString::from("22.22.2")].into_iter(),
+            || Ok(root.clone()),
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("refusing to uninstall"), "{err2}");
+        assert!(sdk22_old.exists());
+
+        // With --force, uninstall proceeds cleanly
+        assert_eq!(
+            run_cli_with_root(
+                [
+                    OsString::from("uninstall"),
+                    OsString::from("--force"),
+                    OsString::from("22.22.2"),
+                ]
+                .into_iter(),
+                || Ok(root.clone()),
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!sdk22_old.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_report_busy_files_empty_when_shims_unlocked() {
+        let base = env::temp_dir().join(format!("node-router-test-busy-names-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("node-router.exe");
+        let bin = base.join("bin");
+        let payload = [b"MZ", BINARY_MARKER.as_slice()].concat();
+        fs::write(&source, &payload).unwrap();
+        setup_shims(&source, &bin, false).unwrap();
+
+        let report = setup_shims(&source, &bin, false).unwrap();
+        assert!(report.busy_files.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_command_handles_lts_wildcard_and_outdated_patch_cleanly() {
+        let root = env::temp_dir().join(format!("node-router-test-default-p2-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        install::write_fake_sdk(&install::sdk_dir(&root, &Version::new(22, 22, 2)));
+        install::write_fake_sdk(&install::sdk_dir(&root, &Version::new(22, 23, 5)));
+        fs::write(
+            root.join("node-releases.json"),
+            r#"[{"version":"v22.23.5","lts":"Jod","files":["win-x64-zip","win-arm64-zip","win-x86-zip"]}]"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_cli_with_root(
+                [OsString::from("default"), OsString::from("22.22.2")].into_iter(),
+                || Ok(root.clone()),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_cli_with_root(
+                [OsString::from("default"), OsString::from("lts/*")].into_iter(),
+                || Ok(root.clone()),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_cli_with_root([OsString::from("default")].into_iter(), || Ok(root.clone()))
+                .unwrap(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

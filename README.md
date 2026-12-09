@@ -54,14 +54,14 @@ node --version
 npm --version
 ```
 
-首次安装且尚未配置默认版本时，会自动把该版本写入 `<root>\default`。
+首次安装且尚未配置默认版本时，会自动初始化 `<root>\default`（完整版本号写入精确版本，范围保留原规格，`lts/*`/`lts/<name>`/`node` 落盘对应主版本号以避免跨大版本跳变）。
 
 ## 管理命令
 
 | 命令 | 说明 |
 |---|---|
-| `node-router install [<spec>]` | 下载、校验 SHA-256 并原子安装匹配的最高版本（别名 `i`；省略参数时读取当前目录 `.node-version`/`.nvmrc`） |
-| `node-router uninstall <version>` | 卸载指定精确版本（别名 `rm`、`remove`） |
+| `node-router install [--default] [<spec>]` | 下载、校验 SHA-256 并原子安装匹配的最高版本（别名 `i`；省略参数时读取当前目录 `.node-version`/`.nvmrc`；加 `--default`/`-d` 同步更新默认版本） |
+| `node-router uninstall [--force] <version>` | 卸载指定精确版本（别名 `rm`、`remove`；若卸载会令默认配置失效，默认拒绝并提示先切换默认版本，加 `--force`/`-f` 强制卸载） |
 | `node-router list` | 列出已安装版本，并标记当前目录生效版本（`active`）与默认版本（`default`）（别名 `ls`） |
 | `node-router default [<spec>]` | 查看或设置默认版本规格（支持精确版本、范围、`lts/*` 等，保存在 `<root>\default`） |
 | `node-router current` | 显示当前目录解析到的版本、来源与 `node.exe` 路径 |
