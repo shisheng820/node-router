@@ -1,8 +1,10 @@
 use crate::{semver::Version, sha256};
 use std::{
     env, fs, io,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const DEFAULT_MIRROR: &str = "https://nodejs.org/dist";
@@ -308,22 +310,60 @@ pub fn sdk_dir(root: &Path, version: &Version) -> PathBuf {
     root.join("versions").join(format!("v{version}"))
 }
 
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+fn validate_managed_directory(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "managed storage must be a regular directory: {}",
+            path.display()
+        )))
+    }
+}
+
+fn create_managed_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => validate_managed_directory(path),
+        Err(err) => Err(err),
+    }
+}
+
+fn create_staging(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = parent.join(format!("{name}-{}-{stamp}", process::id()));
+    fs::create_dir(&staging)?;
+    Ok(staging)
+}
+
 pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
     let versions_dir = root.join("versions");
     let locks_dir = root.join("locks");
-    fs::create_dir_all(&versions_dir)?;
-    fs::create_dir_all(&locks_dir)?;
+    fs::create_dir_all(root)?;
+    create_managed_directory(&versions_dir)?;
+    create_managed_directory(&locks_dir)?;
 
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks_dir.join(format!("v{version}.lock")))?;
-    lock.lock()?;
+    let _lock = crate::win::open_lock(&locks_dir.join(format!("v{version}.lock")))?;
 
     let final_dir = sdk_dir(root, version);
     if final_dir.join("node.exe").is_file() {
         return Ok(final_dir);
+    }
+    match fs::symlink_metadata(&final_dir) {
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "refusing to replace incomplete Node.js SDK at {}; move it aside and retry",
+                final_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
 
     let allow_http = allow_insecure_http();
@@ -354,11 +394,7 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         .map_err(|err| io::Error::other(format!("invalid UTF-8 in SHASUMS256.txt: {err}")))?;
     let expected_sha = parse_shasum(&shasums_text, &archive_name)?;
 
-    let staging = TempDirGuard(versions_dir.join(format!(".tmp-v{version}-{}", process::id())));
-    if staging.0.exists() {
-        fs::remove_dir_all(&staging.0)?;
-    }
-    fs::create_dir_all(&staging.0)?;
+    let staging = TempDirGuard(create_staging(&versions_dir, &format!(".tmp-v{version}"))?);
 
     let zip_path = staging.0.join(&archive_name);
     eprintln!("node-router: downloading Node.js v{version} ({WIN_ARCH}) from {mirror}...");
@@ -386,9 +422,6 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         )));
     }
 
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir)?;
-    }
     fs::rename(&extracted_dir, &final_dir).map_err(|err| {
         io::Error::other(format!(
             "failed to move extracted Node.js v{version} into {}: {err}",
@@ -404,28 +437,62 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
 }
 
 pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
+    let versions_dir = root.join("versions");
+    let not_installed = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Node.js v{version} is not installed in {}",
+                versions_dir.display()
+            ),
+        )
+    };
+    validate_managed_directory(&versions_dir).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            not_installed()
+        } else {
+            err
+        }
+    })?;
     let dir = sdk_dir(root, version);
-    if !dir.exists() {
+    let locks_dir = root.join("locks");
+    create_managed_directory(&locks_dir)?;
+    let _lock = crate::win::open_lock(&locks_dir.join(format!("v{version}.lock")))?;
+    let meta = fs::symlink_metadata(&dir).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            not_installed()
+        } else {
+            io::Error::other(format!("failed to inspect {}: {err}", dir.display()))
+        }
+    })?;
+    if !crate::is_directory_entry(&meta) {
         return Err(io::Error::other(format!(
-            "Node.js v{version} is not installed in {}",
-            root.join("versions").display()
+            "refusing to uninstall {}: expected an SDK directory",
+            dir.display()
         )));
     }
-    let locks_dir = root.join("locks");
-    fs::create_dir_all(&locks_dir)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks_dir.join(format!("v{version}.lock")))?;
-    lock.lock()?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|err| {
-            io::Error::other(format!(
-                "failed to remove {} (is node.exe still running?): {err}",
-                dir.display()
-            ))
-        })?;
+
+    // Remove the version from the index before any recursive deletion.
+    let staging = create_staging(&versions_dir, &format!(".uninstall-v{version}"))?;
+    let retired = staging.join("sdk");
+    if let Err(err) = fs::rename(&dir, &retired) {
+        let _ = fs::remove_dir(&staging);
+        return Err(io::Error::other(format!(
+            "failed to move {} out of the installed versions (is Node running?): {err}",
+            dir.display()
+        )));
+    }
+
+    let cleanup = if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        fs::remove_dir(&retired).and_then(|()| fs::remove_dir(&staging))
+    } else {
+        fs::remove_dir_all(&staging)
+    };
+    if let Err(err) = cleanup {
+        eprintln!(
+            "node-router: warning: Node.js v{version} is no longer selectable; remove the remaining files at {} after closing processes using them: {err}",
+            staging.display()
+        );
     }
     Ok(())
 }
@@ -433,6 +500,83 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn uninstall_preserves_files_on_rename_failure() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-uninstall-{}", process::id())),
+        );
+        let version = Version::new(22, 22, 2);
+        let sdk = sdk_dir(&root.0, &version);
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(sdk.join("node.exe"), b"test runtime").unwrap();
+        fs::write(sdk.join("a-required.txt"), b"test dependency").unwrap();
+
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS opens a directory handle.
+            .open(&sdk)
+            .unwrap();
+        assert!(uninstall_version(&root.0, &version).is_err());
+        assert!(sdk.join("node.exe").is_file());
+        assert!(sdk.join("a-required.txt").is_file());
+        drop(busy);
+
+        uninstall_version(&root.0, &version).unwrap();
+        assert!(!sdk.exists());
+        assert_eq!(fs::read_dir(root.0.join("versions")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn install_does_not_replace_an_incomplete_sdk_directory() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-incomplete-sdk-{}", process::id())),
+        );
+        let version = Version::new(22, 22, 2);
+        let sdk = sdk_dir(&root.0, &version);
+        fs::create_dir_all(&sdk).unwrap();
+        let marker = sdk.join("retained.txt");
+        fs::write(&marker, b"retained").unwrap();
+
+        let err = install_version(&root.0, &version).unwrap_err();
+        assert!(err.to_string().contains("incomplete Node.js SDK"), "{err}");
+        assert_eq!(fs::read(marker).unwrap(), b"retained");
+    }
+
+    #[test]
+    fn managed_storage_rejects_directory_links() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-storage-link-{}", process::id())),
+        );
+        let version = Version::new(22, 22, 2);
+        let target = root.0.join("other");
+        let versions = root.0.join("versions");
+        fs::create_dir_all(&target).unwrap();
+        match std::os::windows::fs::symlink_dir(&target, &versions) {
+            Err(err) if err.raw_os_error() == Some(1314) => return,
+            result => result.unwrap(),
+        }
+        let fixture = target.join(format!("v{version}"));
+        fs::create_dir(&fixture).unwrap();
+        let marker = fixture.join("node.exe");
+        fs::write(&marker, b"retained").unwrap();
+
+        assert!(
+            install_version(&root.0, &version)
+                .unwrap_err()
+                .to_string()
+                .contains("managed storage")
+        );
+        assert!(
+            uninstall_version(&root.0, &version)
+                .unwrap_err()
+                .to_string()
+                .contains("managed storage")
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"retained");
+    }
 
     #[test]
     fn parses_shasums_file() {

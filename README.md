@@ -48,6 +48,8 @@ npm --version
 | `node-router refresh` | 刷新缓存的 `node-releases.json`（用于离线 LTS 解析） |
 | `node-router setup [--force] [<bin-dir>]` | 在指定目录（默认当前 exe 目录）创建/更新全部硬链接 shim；默认拒绝覆盖非本工具文件（加 `--force` 强制覆盖），运行中被占用的 shim 会自动改名热替换 |
 
+`setup` 会先准备所有新入口。替换失败时会尝试恢复原文件，无法恢复的文件会保留并报告备份路径。`uninstall` 会先将 SDK 移出可选版本目录，再删除文件。如果文件占用导致清理未完成，命令会报告剩余文件的位置。
+
 ## 选版规则与窗口隔离
 
 转发器按以下优先级决定版本：

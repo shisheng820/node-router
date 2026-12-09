@@ -1,14 +1,102 @@
+use std::{
+    fs,
+    io::{self, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    process,
+};
+
 type Bool = i32;
 type Dword = u32;
 
 const CTRL_C_EVENT: Dword = 0;
 const CTRL_BREAK_EVENT: Dword = 1;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_SHARE_READ_WRITE: u32 = 0x3;
 
 unsafe extern "system" {
+    fn NeedCurrentDirectoryForExePathW(exe_name: *const u16) -> Bool;
     fn SetConsoleCtrlHandler(
         handler: Option<unsafe extern "system" fn(Dword) -> Bool>,
         add: Bool,
     ) -> Bool;
+}
+
+pub fn cmd_searches_current_directory() -> bool {
+    // CMD uses this API to respect NoDefaultCurrentDirectoryInExePath.
+    const NODE: [u16; 5] = [b'n' as u16, b'o' as u16, b'd' as u16, b'e' as u16, 0];
+    unsafe { NeedCurrentDirectoryForExePathW(NODE.as_ptr()) != 0 }
+}
+
+pub fn open_lock(path: &Path) -> io::Result<fs::File> {
+    // Deny delete sharing so another caller cannot replace the locked file.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|err| io::Error::other(format!("cannot open {}: {err}", path.display())))?;
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!(
+            "lock must be a regular file: {}",
+            path.display()
+        )));
+    }
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn write_config_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("configuration path has no parent directory"))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let check_target = || match fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "refusing to replace non-regular configuration file {}",
+            path.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    };
+    check_target()?;
+    fs::create_dir_all(directory)?;
+    for attempt in 0..16 {
+        let temp = directory.join(format!(".{name}.{}.{attempt}.tmp", process::id()));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = file.write_all(data).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written
+            .and_then(|()| check_target())
+            .and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        return result;
+    }
+    Err(io::Error::other(format!(
+        "no free temporary file name for {}",
+        path.display()
+    )))
 }
 
 unsafe extern "system" fn ignore_ctrl_c(ctrl_type: Dword) -> Bool {

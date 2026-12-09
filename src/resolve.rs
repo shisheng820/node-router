@@ -1,13 +1,13 @@
 use crate::{
     install,
     semver::{Range, Version},
+    win,
 };
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     env, fs, io,
     path::{Path, PathBuf},
-    process,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,17 +294,7 @@ pub fn fetch_and_cache_releases(
         .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
 
     let target = root.join("node-releases.json");
-    let write_res = (|| -> io::Result<()> {
-        fs::create_dir_all(root)?;
-        let tmp = root.join(format!(".node-releases.{}.tmp", process::id()));
-        fs::write(&tmp, &data)?;
-        if let Err(err) = fs::rename(&tmp, &target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
-    })();
-    if let Err(err) = write_res
+    if let Err(err) = win::write_config_atomic(&target, &data)
         && require_cache_write
     {
         return Err(io::Error::other(format!(
@@ -476,6 +466,7 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process;
 
     fn sample_releases() -> Vec<ReleaseEntry> {
         serde_json::from_str(

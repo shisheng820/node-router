@@ -54,25 +54,53 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn is_node_router_binary(path: &Path) -> io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum RouterGeneration {
+    Legacy,
+    Current,
+}
+
+fn router_generation(path: &Path) -> io::Result<Option<RouterGeneration>> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ROUTER_BINARY_BYTES {
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = fs::read(path)?;
+    if !bytes.starts_with(b"MZ") {
+        return Ok(None);
+    }
     let marker = std::hint::black_box(BINARY_MARKER.as_slice());
     if contains_subslice(&bytes, marker) {
-        return Ok(true);
+        return Ok(Some(RouterGeneration::Current));
     }
     // Compatibility for upgrading from v0.1 / early v0.2 shims prior to BINARY_MARKER
-    Ok(contains_subslice(&bytes, b"NODE_ROUTE_COREPACK_DIST"))
+    Ok(
+        (contains_subslice(&bytes, b"nodeenv requires an absolute executable path")
+            && contains_subslice(&bytes, b"NODE_ROUTE_VERSION"))
+        .then_some(RouterGeneration::Legacy),
+    )
+}
+
+fn is_node_router_binary(path: &Path) -> io::Result<bool> {
+    router_generation(path).map(|generation| generation.is_some())
 }
 
 fn is_stale_backup_name(name: &str) -> bool {
-    if !name.starts_with('.') {
+    let Some(name) = name.strip_prefix('.') else {
         return false;
+    };
+    let is_shim = |stem| stem == "node-router" || SHIM_NAMES.contains(&stem);
+    if let Some(stem) = name.strip_suffix(".exe.v0.1.old") {
+        return is_shim(stem);
     }
-    name.contains(".exe.old.") || name.ends_with(".exe.v0.1.old")
+    let Some((stem, suffix)) = name.split_once(".exe.old.") else {
+        return false;
+    };
+    let (pid, attempt) = suffix
+        .split_once('.')
+        .map_or((suffix, None), |(pid, attempt)| (pid, Some(attempt)));
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    is_shim(stem) && is_number(pid) && attempt.is_none_or(is_number)
 }
 
 fn cleanup_stale_backups(bin_dir: &Path) -> usize {
@@ -82,6 +110,7 @@ fn cleanup_stale_backups(bin_dir: &Path) -> usize {
             let file_name = entry.file_name();
             if let Some(name) = file_name.to_str()
                 && is_stale_backup_name(name)
+                && is_node_router_binary(&entry.path()).unwrap_or(false)
                 && fs::remove_file(entry.path()).is_ok()
             {
                 cleaned += 1;
@@ -91,13 +120,31 @@ fn cleanup_stale_backups(bin_dir: &Path) -> usize {
     cleaned
 }
 
-/// Remove an existing file/symlink, or on Windows `PermissionDenied` (file busy /
-/// currently executing), rename it aside so the new binary/hardlink can be put
-/// in place without killing running processes.
-fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
+fn move_to_setup_backup(source: &Path, target: &Path, kind: &str) -> io::Result<PathBuf> {
+    let file_name = target.file_name().unwrap_or_default().to_string_lossy();
+    let pid = process::id();
+    for attempt in 0..16 {
+        let aside = target.with_file_name(format!(".{file_name}.{kind}.{pid}.{attempt}"));
+        match fs::symlink_metadata(&aside) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::rename(source, &aside).map_err(|err| {
+            io::Error::other(format!("failed to move {} aside: {err}", source.display()))
+        })?;
+        return Ok(aside);
+    }
+    Err(io::Error::other(format!(
+        "no free backup name for {}",
+        target.display()
+    )))
+}
+
+fn back_up_shim(target: &Path) -> io::Result<Option<PathBuf>> {
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(io::Error::other(format!(
                 "failed to inspect {}: {err}",
@@ -111,43 +158,21 @@ fn remove_or_rename_aside(target: &Path) -> io::Result<bool> {
             target.display()
         )));
     }
-    match fs::remove_file(target) {
-        Ok(()) => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let file_name = target
-                .file_name()
-                .ok_or_else(|| io::Error::other("invalid target path"))?
-                .to_string_lossy();
-            let pid = process::id();
-            for attempt in 0..16u32 {
-                let suffix = if attempt == 0 {
-                    format!(".{file_name}.old.{pid}")
-                } else {
-                    format!(".{file_name}.old.{pid}.{attempt}")
-                };
-                let aside = target.with_file_name(suffix);
-                if fs::symlink_metadata(&aside).is_ok() {
-                    let _ = fs::remove_file(&aside);
-                }
-                if fs::rename(target, &aside).is_ok() {
-                    return Ok(true);
-                }
-            }
-            Err(io::Error::other(format!(
-                "failed to replace busy {} (close running processes and retry): {err}",
-                target.display()
-            )))
-        }
-        Err(err) => Err(io::Error::other(format!(
-            "failed to replace {}: {err}",
-            target.display()
-        ))),
+    // Rollback copies must never be mistaken for completed upgrade backups.
+    move_to_setup_backup(target, target, "pending").map(Some)
+}
+
+struct SetupStage(PathBuf);
+
+impl Drop for SetupStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<SetupReport> {
     fs::create_dir_all(bin_dir)?;
+    let _lock = win::open_lock(&bin_dir.join(".node-router.setup.lock"))?;
     let master = bin_dir.join("node-router.exe");
     let same_master = master_src
         .canonicalize()
@@ -200,56 +225,117 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
         check_target(&bin_dir.join(format!("{name}.exe")))?;
     }
 
-    let mut report = SetupReport {
-        cleaned_old: cleanup_stale_backups(bin_dir),
-        ..SetupReport::default()
+    let stage_dir = bin_dir.join(format!(".node-router.setup.{}", process::id()));
+    fs::create_dir(&stage_dir)?;
+    let stage = SetupStage(stage_dir);
+    let staged_master = if same_master {
+        master.clone()
+    } else {
+        let path = stage.0.join("node-router.exe");
+        fs::copy(master_src, &path)?;
+        path
     };
+    let mut report = SetupReport::default();
+    let mut staged = Vec::new();
 
     if !same_master {
-        if remove_or_rename_aside(&master)? {
-            report.renamed_busy += 1;
-        }
-        fs::copy(master_src, &master).map_err(|err| {
-            io::Error::other(format!("failed to copy to {}: {err}", master.display()))
-        })?;
+        staged.push((staged_master.clone(), master));
     }
-
     for name in SHIM_NAMES {
-        let target = bin_dir.join(format!("{name}.exe"));
-        if remove_or_rename_aside(&target)? {
-            report.renamed_busy += 1;
-        }
-        if fs::hard_link(&master, &target).is_ok() {
+        let file_name = format!("{name}.exe");
+        let path = stage.0.join(&file_name);
+        if fs::hard_link(&staged_master, &path).is_ok() {
             report.linked += 1;
         } else {
-            fs::copy(&master, &target).map_err(|err| {
-                io::Error::other(format!("failed to create {}: {err}", target.display()))
-            })?;
+            fs::copy(&staged_master, &path)?;
             report.copied += 1;
+        }
+        staged.push((path, bin_dir.join(file_name)));
+    }
+
+    let mut replaced = Vec::new();
+    let result = (|| -> io::Result<()> {
+        for (source, target) in &staged {
+            let backup = back_up_shim(target)?;
+            let existed = backup.is_some();
+            if let Some(backup) = backup {
+                replaced.push((target, Some(backup)));
+            }
+            fs::rename(source, target).map_err(|err| {
+                io::Error::other(format!("failed to publish {}: {err}", target.display()))
+            })?;
+            if !existed {
+                replaced.push((target, None));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let mut rollback_errors = Vec::new();
+        for (target, backup) in replaced.into_iter().rev() {
+            match backup {
+                Some(path) => {
+                    if let Err(err) = fs::rename(&path, target) {
+                        rollback_errors.push(format!(
+                            "{} remains backed up at {}: {err}",
+                            target.display(),
+                            path.display()
+                        ));
+                    }
+                }
+                None => {
+                    if let Err(err) = fs::remove_file(target) {
+                        rollback_errors
+                            .push(format!("failed to remove {}: {err}", target.display()));
+                    }
+                }
+            }
+        }
+        if rollback_errors.is_empty() {
+            return Err(err);
+        }
+        return Err(io::Error::other(format!(
+            "{err}; rollback incomplete: {}",
+            rollback_errors.join(", ")
+        )));
+    }
+
+    report.cleaned_old = cleanup_stale_backups(bin_dir);
+    for (target, backup) in replaced {
+        if let Some(path) = backup
+            && fs::remove_file(&path).is_err()
+        {
+            report.renamed_busy += 1;
+            if let Err(err) = move_to_setup_backup(&path, target, "old") {
+                eprintln!("node-router: retained backup at {}: {err}", path.display());
+            }
         }
     }
     Ok(report)
 }
 
-fn find_path_node_executables_in(path_var: &OsStr) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for dir in env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join("node.exe");
-        if candidate.is_file() {
-            found.push(candidate);
-        }
-    }
-    found
-}
+fn find_cmd_node(cwd: Option<&Path>, path: &OsStr, pathext: &OsStr) -> Option<PathBuf> {
+    let extensions = if pathext.is_empty() {
+        ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into()
+    } else {
+        pathext.to_string_lossy()
+    };
+    let names: Vec<_> = extensions
+        .split(';')
+        .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\', ':']))
+        .map(|ext| format!("node{ext}"))
+        .collect();
 
-fn find_path_node_executables() -> Vec<PathBuf> {
-    match env::var_os("PATH") {
-        Some(path_var) => find_path_node_executables_in(&path_var),
-        None => Vec::new(),
-    }
+    cwd.map(Path::to_path_buf)
+        .into_iter()
+        .chain(env::split_paths(path))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|path| path.is_file())
+        })
 }
 
 fn run_doctor(root: &Path) -> io::Result<i32> {
@@ -385,33 +471,53 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         }
     }
 
-    // 6. PATH ordering check
+    // 6. CMD lookup checks the current directory and PATH in PATHEXT order.
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let nodes = find_path_node_executables();
-    match nodes.first() {
+    let cwd = win::cmd_searches_current_directory()
+        .then(|| env::current_dir().ok())
+        .flatten();
+    let path = env::var_os("PATH").unwrap_or_default();
+    let pathext = env::var_os("PATHEXT").unwrap_or_default();
+    match find_cmd_node(cwd.as_deref(), &path, &pathext) {
         Some(first) => {
-            let is_ours = is_node_router_binary(first).unwrap_or(false);
-            if is_ours {
+            let generation = first
+                .extension()
+                .filter(|ext| ext.eq_ignore_ascii_case("exe"))
+                .and_then(|_| router_generation(&first).ok().flatten());
+            if generation == Some(RouterGeneration::Current) {
                 println!("[OK]   PATH node   : {}", first.display());
-            } else {
+            } else if generation == Some(RouterGeneration::Legacy) {
                 println!(
-                    "[WARN] PATH node   : {} precedes node-router in PATH",
+                    "[WARN] PATH node   : CMD resolves node to legacy Node Router at {}",
                     first.display()
                 );
-                if let Some(dir) = &exe_dir {
+                println!(
+                    "       Hint        : run `node-router setup` for the current shims and check PATH order"
+                );
+                warnings += 1;
+            } else {
+                println!(
+                    "[WARN] PATH node   : CMD resolves node to {} instead of node-router",
+                    first.display()
+                );
+                if cwd
+                    .as_deref()
+                    .is_some_and(|cwd| first.parent() == Some(cwd))
+                {
+                    println!("       Hint        : the current directory takes precedence in CMD");
+                } else if let Some(dir) = &exe_dir {
                     println!(
-                        "       Hint        : place {} before {} in PATH",
-                        dir.display(),
-                        first.parent().unwrap_or(first).display()
+                        "       Hint        : check PATH order for {} and PATHEXT",
+                        dir.display()
                     );
                 }
                 warnings += 1;
             }
         }
         None => {
-            println!("[WARN] PATH node   : no node.exe found in PATH");
+            println!("[WARN] PATH node   : CMD could not resolve node using PATH and PATHEXT");
             if let Some(dir) = &exe_dir {
                 println!(
                     "       Hint        : run `node-router setup` and add {} to PATH",
@@ -650,9 +756,8 @@ fn detect_entry(argv0: &OsStr) -> String {
 }
 
 fn write_default_file(root: &Path, spec: &str) -> io::Result<()> {
-    fs::create_dir_all(root)?;
     let path = root.join("default");
-    fs::write(&path, format!("{spec}\n"))
+    win::write_config_atomic(&path, format!("{spec}\n").as_bytes())
         .map_err(|err| io::Error::other(format!("failed to write {}: {err}", path.display())))
 }
 
@@ -956,7 +1061,7 @@ fn run_cli(root: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<
             );
             if report.renamed_busy > 0 {
                 println!(
-                    "Note: {} running shim(s) were renamed aside (.old.*) and will be cleaned on next setup.",
+                    "Note: {} replaced file(s) still have backups; Node Router backups are cleaned by later setup runs once available.",
                     report.renamed_busy
                 );
             }
@@ -1247,13 +1352,25 @@ mod tests {
 
         // Stale .old.* backup present
         let stale = bin_dir.join(".npx.exe.old.99999");
-        fs::write(&stale, b"old").unwrap();
+        fs::write(&stale, &fake_router).unwrap();
+        let unrelated = bin_dir.join(".unrelated.exe.old.123");
+        fs::write(&unrelated, &fake_router).unwrap();
+        let foreign_backup = bin_dir.join(".node.exe.old.123");
+        fs::write(&foreign_backup, b"MZ foreign NODE_ROUTE_COREPACK_DIST").unwrap();
+        let pending = bin_dir.join(".node.exe.pending.123.0");
+        fs::write(&pending, &fake_router).unwrap();
 
         // With --force: succeeds and cleans stale .old.*
         let report = setup_shims(&master_src, &bin_dir, true).unwrap();
         assert_eq!(report.linked + report.copied, SHIM_NAMES.len());
         assert_eq!(report.cleaned_old, 1);
         assert!(!stale.exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), fake_router);
+        assert_eq!(
+            fs::read(&foreign_backup).unwrap(),
+            b"MZ foreign NODE_ROUTE_COREPACK_DIST"
+        );
+        assert_eq!(fs::read(&pending).unwrap(), fake_router);
         assert!(is_node_router_binary(&foreign_node).unwrap());
 
         // Subsequent setup without --force succeeds because files are now owned by node-router
@@ -1276,17 +1393,173 @@ mod tests {
     }
 
     #[test]
-    fn path_scanner_skips_empty_segments() {
+    fn default_write_does_not_follow_destination_or_temp_symlinks() {
+        use std::os::windows::fs::symlink_file;
+
+        let root =
+            env::temp_dir().join(format!("node-router-test-default-write-{}", process::id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("default");
+        let external = root.join("unrelated.txt");
+        fs::write(&external, b"unchanged").unwrap();
+        match symlink_file(&external, &target) {
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            result => result.unwrap(),
+        }
+        assert!(write_default_file(&root, "22.22.2").is_err());
+        assert_eq!(fs::read(&external).unwrap(), b"unchanged");
+
+        fs::remove_file(&target).unwrap();
+        let temp = root.join(format!(".default.{}.0.tmp", process::id()));
+        symlink_file(&external, &temp).unwrap();
+        fs::hard_link(&external, &target).unwrap();
+        write_default_file(&root, "22.22.2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"22.22.2\n");
+        assert_eq!(fs::read(&external).unwrap(), b"unchanged");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_rejects_dangling_lock_symlink_without_creating_target() {
+        let base = env::temp_dir().join(format!("node-router-test-setup-lock-{}", process::id()));
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let source = base.join("source.exe");
+        fs::write(&source, b"MZ").unwrap();
+        let external_file = base.join("outside-bin");
+        let lock_path = bin.join(".node-router.setup.lock");
+
+        match std::os::windows::fs::symlink_file(&external_file, &lock_path) {
+            // Some Windows installations require administrator or Developer Mode for symlinks.
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                fs::remove_dir_all(base).unwrap();
+                return;
+            }
+            result => result.unwrap(),
+        }
+        let err = setup_shims(&source, &bin, true).unwrap_err();
+        assert!(
+            err.to_string().contains("lock must be a regular file"),
+            "{err}"
+        );
+        assert!(!external_file.exists());
+        assert!(!bin.join("node-router.exe").exists());
+        assert!(
+            fs::symlink_metadata(&lock_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn setup_restores_previous_shims_after_late_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base =
+            env::temp_dir().join(format!("node-router-test-setup-rollback-{}", process::id()));
+        fs::create_dir(&base).unwrap();
+        let source = base.join("upgrade.exe");
+        let bin = base.join("bin");
+        let old = [b"MZ", BINARY_MARKER.as_slice(), b"old"].concat();
+        let new = [b"MZ", BINARY_MARKER.as_slice(), b"new"].concat();
+        fs::write(&source, &old).unwrap();
+        setup_shims(&source, &bin, false).unwrap();
+        fs::write(&source, &new).unwrap();
+        fs::remove_file(bin.join("npm.exe")).unwrap();
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, without FILE_SHARE_DELETE
+            .open(bin.join("nodeenv.exe"))
+            .unwrap();
+        let err = setup_shims(&source, &bin, false).unwrap_err();
+        assert!(err.to_string().contains("nodeenv.exe"), "{err}");
+        assert!(!err.to_string().contains("rollback incomplete"), "{err}");
+        assert!(!bin.join("npm.exe").exists());
+        for name in std::iter::once(&"node-router").chain(SHIM_NAMES) {
+            if *name != "npm" {
+                assert_eq!(fs::read(bin.join(format!("{name}.exe"))).unwrap(), old);
+            }
+        }
+        assert!(fs::read_dir(&bin).unwrap().flatten().all(|entry| {
+            let name = entry.file_name();
+            !name.to_string_lossy().contains(".pending.")
+        }));
+
+        drop(lock);
+        setup_shims(&source, &bin, false).unwrap();
+        assert_eq!(fs::read(bin.join("npm.exe")).unwrap(), new);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn doctor_looks_up_cmd_node_in_directory_and_extension_order() {
         let base = env::temp_dir().join(format!("node-router-test-path-{}", process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let fake_node = base.join("node.exe");
-        fs::write(&fake_node, b"MZ").unwrap();
+        let first = base.join("first");
+        let second = base.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        for fixture in [
+            base.join("node.CMD"),
+            first.join("node.CMD"),
+            second.join("node.EXE"),
+            second.join("node.BAT"),
+        ] {
+            fs::write(fixture, b"test").unwrap();
+        }
 
-        let path_val = OsString::from(format!(";;{};;", base.display()));
-        let found = find_path_node_executables_in(&path_val);
-        assert_eq!(found, vec![fake_node]);
+        let paths = env::join_paths([Path::new(""), &first, &second]).unwrap();
+        let standard = OsStr::new(".EXE;.BAT;.CMD");
+        assert_eq!(
+            find_cmd_node(None, &paths, standard),
+            Some(first.join("node.CMD"))
+        );
+        assert_eq!(
+            find_cmd_node(Some(&base), &paths, standard),
+            Some(base.join("node.CMD"))
+        );
+        assert_eq!(
+            find_cmd_node(None, second.as_os_str(), OsStr::new(".BAT;.EXE")),
+            Some(second.join("node.BAT"))
+        );
+        assert_eq!(
+            find_cmd_node(None, &paths, OsStr::new(".EXE")),
+            Some(second.join("node.EXE"))
+        );
+        assert_eq!(
+            find_cmd_node(None, &paths, OsStr::new("")),
+            Some(first.join("node.CMD"))
+        );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_binary_is_upgradeable_but_does_not_count_as_current_in_doctor() {
+        let base = env::temp_dir().join(format!("node-router-test-generation-{}", process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let binary = base.join("node.exe");
+        fs::write(
+            &binary,
+            b"MZnodeenv requires an absolute executable path\0NODE_ROUTE_VERSION",
+        )
+        .unwrap();
+        assert!(is_node_router_binary(&binary).unwrap());
+        assert_eq!(
+            router_generation(&binary).unwrap(),
+            Some(RouterGeneration::Legacy)
+        );
+        fs::write(&binary, [b"MZ", BINARY_MARKER.as_slice()].concat()).unwrap();
+        assert_eq!(
+            router_generation(&binary).unwrap(),
+            Some(RouterGeneration::Current)
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 }
