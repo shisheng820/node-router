@@ -40,7 +40,8 @@ enum LtsField {
 #[derive(Deserialize)]
 pub struct ReleaseEntry {
     pub version: String,
-    lts: LtsField,
+    #[serde(default)]
+    lts: Option<LtsField>,
     #[serde(default)]
     files: Vec<String>,
 }
@@ -52,7 +53,7 @@ impl ReleaseEntry {
 
     pub fn lts_name(&self) -> Option<&str> {
         match &self.lts {
-            LtsField::Name(name) if !name.is_empty() => Some(name.as_str()),
+            Some(LtsField::Name(name)) if !name.is_empty() => Some(name.as_str()),
             _ => None,
         }
     }
@@ -405,20 +406,46 @@ pub fn legacy_vfox_hint(root: &Path) -> String {
     )
 }
 
-pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<ResolvedSdk>> {
+pub fn resolve_installed_with_cache(
+    root: &Path,
+    input: &str,
+    installed: &[Version],
+    releases_cache: &mut Option<io::Result<Vec<ReleaseEntry>>>,
+) -> io::Result<Option<ResolvedSdk>> {
     let request = parse_request(input)?;
-    let releases = if matches!(request, Request::Lts(_)) {
-        load_cached_releases(root)?
+    let releases: &[ReleaseEntry] = if matches!(request, Request::Lts(_)) {
+        let cached = releases_cache.get_or_insert_with(|| load_cached_releases(root));
+        match cached {
+            Ok(list) => list.as_slice(),
+            Err(err) => return Err(io::Error::new(err.kind(), err.to_string())),
+        }
     } else {
-        Vec::new()
+        &[]
     };
-    let installed = list_installed(root)?;
     Ok(
-        find_matching_installed(&installed, &request, &releases).map(|version| ResolvedSdk {
+        find_matching_installed(installed, &request, releases).map(|version| ResolvedSdk {
             dir: install::sdk_dir(root, &version),
             version,
         }),
     )
+}
+
+pub fn resolve_installed_only(root: &Path, input: &str) -> io::Result<Option<ResolvedSdk>> {
+    let installed = list_installed(root)?;
+    let mut cache = None;
+    resolve_installed_with_cache(root, input, &installed, &mut cache)
+}
+
+/// If `input` requests a single exact SemVer version (e.g. `22.22.2`, `v22.22.2`,
+/// or `=22.22.2`) that is already installed locally, return it without a network lookup.
+pub fn exact_installed_version(root: &Path, input: &str) -> Option<Version> {
+    let trimmed = input.trim();
+    let stripped = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+    let version = Version::parse(stripped).ok()?;
+    install::sdk_dir(root, &version)
+        .join("node.exe")
+        .is_file()
+        .then_some(version)
 }
 
 pub fn resolve_remote(root: &Path, input: &str) -> io::Result<Version> {
@@ -558,6 +585,55 @@ mod tests {
         let latest = latest_lts_release(&releases).unwrap();
         assert_eq!(latest.version, "v22.22.2");
         assert_eq!(latest.lts_name(), Some("Jod"));
+    }
+
+    #[test]
+    fn release_entry_tolerates_null_or_missing_lts_field() {
+        let releases: Vec<ReleaseEntry> = serde_json::from_str(
+            r#"[
+                {"version":"v25.0.0","lts":null,"files":["win-x64-zip"]},
+                {"version":"v24.1.0","files":["win-x64-zip"]},
+                {"version":"v22.22.2","lts":"Jod","files":["win-x64-zip"]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(releases[0].lts_name(), None);
+        assert_eq!(releases[1].lts_name(), None);
+        assert_eq!(releases[2].lts_name(), Some("Jod"));
+    }
+
+    #[test]
+    fn resolve_installed_with_cache_reuses_loaded_releases_and_detects_exact_local() {
+        let root = env::temp_dir().join(format!("node-router-test-cache-res-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sdk22 = install::sdk_dir(&root, &Version::new(22, 22, 2));
+        fs::create_dir_all(&sdk22).unwrap();
+        fs::write(sdk22.join("node.exe"), b"").unwrap();
+
+        assert_eq!(
+            exact_installed_version(&root, "22.22.2"),
+            Some(Version::new(22, 22, 2))
+        );
+        assert_eq!(
+            exact_installed_version(&root, "=v22.22.2"),
+            Some(Version::new(22, 22, 2))
+        );
+        assert_eq!(exact_installed_version(&root, "22"), None);
+        assert_eq!(exact_installed_version(&root, "lts/*"), None);
+        assert_eq!(exact_installed_version(&root, "99.0.0"), None);
+
+        let installed = list_installed(&root).unwrap();
+        let mut cache = Some(Ok(sample_releases()));
+        let r1 = resolve_installed_with_cache(&root, "lts/*", &installed, &mut cache)
+            .unwrap()
+            .unwrap();
+        let r2 = resolve_installed_with_cache(&root, "22", &installed, &mut cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.version, Version::new(22, 22, 2));
+        assert_eq!(r2.version, Version::new(22, 22, 2));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

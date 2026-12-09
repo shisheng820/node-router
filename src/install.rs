@@ -4,7 +4,6 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const DEFAULT_MIRROR: &str = "https://nodejs.org/dist";
@@ -160,28 +159,34 @@ fn proto_spec(allow_http: bool) -> &'static str {
     if allow_http { "=http,https" } else { "=https" }
 }
 
+fn fetch_curl_args(url: &str, max_time: &str, proto: &'static str) -> Vec<String> {
+    vec![
+        "-q".into(),
+        "-g".into(),
+        "-fsSL".into(),
+        "--compressed".into(),
+        "--proto".into(),
+        proto.into(),
+        "--proto-redir".into(),
+        proto.into(),
+        "--retry".into(),
+        "2".into(),
+        "--connect-timeout".into(),
+        "15".into(),
+        "--max-time".into(),
+        max_time.into(),
+        "--".into(),
+        url.into(),
+    ]
+}
+
 pub fn fetch_bytes(url: &str, max_time_secs: u32, allow_http: bool) -> io::Result<Vec<u8>> {
     let curl = system_tool("curl.exe")?;
     let max_time = max_time_secs.to_string();
     let proto = proto_spec(allow_http);
+    let args = fetch_curl_args(url, &max_time, proto);
     let output = Command::new(&curl)
-        .args([
-            "-q",
-            "-g",
-            "-fsSL",
-            "--proto",
-            proto,
-            "--proto-redir",
-            proto,
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            &max_time,
-            "--",
-            url,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .output()
         .map_err(|err| io::Error::other(format!("failed to run {}: {err}", curl.display())))?;
@@ -333,16 +338,77 @@ pub fn create_managed_directory(path: &Path) -> io::Result<()> {
 }
 
 fn create_staging(parent: &Path, name: &str) -> io::Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staging = parent.join(format!("{name}-{}-{stamp}", process::id()));
-    fs::create_dir(&staging)?;
-    Ok(staging)
+    let pid = process::id();
+    for attempt in 0..64u32 {
+        let staging = parent.join(format!("{name}-{pid}-{attempt}"));
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other(format!(
+        "no free staging directory in {}",
+        parent.display()
+    )))
+}
+
+fn cleanup_stale_install_staging(versions_dir: &Path, version: &Version) -> usize {
+    let prefixes = [format!(".t-v{version}-"), format!(".tmp-v{version}-")];
+    let mut cleaned = 0;
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !prefixes.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let path = entry.path();
+        if validate_managed_directory(&path).is_ok() && fs::remove_dir_all(&path).is_ok() {
+            cleaned += 1;
+        }
+    }
+    cleaned
+}
+
+pub fn list_stale_staging_dirs(root: &Path) -> Vec<PathBuf> {
+    let versions_dir = root.join("versions");
+    let Ok(entries) = fs::read_dir(&versions_dir) else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".t-v")
+            || name.starts_with(".tmp-v")
+            || name.starts_with(".u-v")
+            || name.starts_with(".uninstall-v")
+        {
+            stale.push(entry.path());
+        }
+    }
+    stale.sort();
+    stale
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallResult {
+    pub dir: PathBuf,
+    pub already_installed: bool,
 }
 
 pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
+    install_version_with_status(root, version).map(|res| res.dir)
+}
+
+pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result<InstallResult> {
     let versions_dir = root.join("versions");
     let locks_dir = root.join("locks");
     fs::create_dir_all(root)?;
@@ -353,7 +419,10 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
 
     let final_dir = sdk_dir(root, version);
     if final_dir.join("node.exe").is_file() {
-        return Ok(final_dir);
+        return Ok(InstallResult {
+            dir: final_dir,
+            already_installed: true,
+        });
     }
     match fs::symlink_metadata(&final_dir) {
         Ok(_) => {
@@ -365,6 +434,9 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
+
+    // Safe to clean any leftover interrupted staging dirs for this version while holding its lock.
+    cleanup_stale_install_staging(&versions_dir, version);
 
     let allow_http = allow_insecure_http();
     let mirror = mirror_url()?;
@@ -394,7 +466,7 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         .map_err(|err| io::Error::other(format!("invalid UTF-8 in SHASUMS256.txt: {err}")))?;
     let expected_sha = parse_shasum(&shasums_text, &archive_name)?;
 
-    let staging = TempDirGuard(create_staging(&versions_dir, &format!(".tmp-v{version}"))?);
+    let staging = TempDirGuard(create_staging(&versions_dir, &format!(".t-v{version}"))?);
 
     let zip_path = staging.0.join(&archive_name);
     eprintln!("node-router: downloading Node.js v{version} ({WIN_ARCH}) from {mirror}...");
@@ -416,9 +488,17 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
     extract_zip(&zip_path, &staging.0)?;
 
     let extracted_dir = staging.0.join(&stem);
-    if !extracted_dir.join("node.exe").is_file() {
+    validate_managed_directory(&extracted_dir).map_err(|_| {
+        io::Error::other(format!(
+            "extracted archive is missing regular directory {stem}"
+        ))
+    })?;
+    let extracted_node = extracted_dir.join("node.exe");
+    let node_meta = fs::symlink_metadata(&extracted_node)
+        .map_err(|_| io::Error::other(format!("extracted archive is missing {stem}\\node.exe")))?;
+    if !node_meta.is_file() || node_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other(format!(
-            "extracted archive is missing {stem}\\node.exe"
+            "extracted archive has non-regular {stem}\\node.exe"
         )));
     }
 
@@ -433,7 +513,10 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         "node-router: installed Node.js v{version} -> {}",
         final_dir.display()
     );
-    Ok(final_dir)
+    Ok(InstallResult {
+        dir: final_dir,
+        already_installed: false,
+    })
 }
 
 pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
@@ -484,7 +567,7 @@ pub fn uninstall_version(root: &Path, version: &Version) -> io::Result<()> {
     }
 
     // Remove the version from the index before any recursive deletion.
-    let staging = create_staging(&versions_dir, &format!(".uninstall-v{version}"))?;
+    let staging = create_staging(&versions_dir, &format!(".u-v{version}"))?;
     let retired = staging.join("sdk");
     if let Err(err) = fs::rename(&dir, &retired) {
         let _ = fs::remove_dir(&staging);
@@ -686,5 +769,34 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  node-v22.22.2-
         );
         assert_eq!(proto_spec(false), "=https");
         assert_eq!(proto_spec(true), "=http,https");
+        let curl_args = fetch_curl_args("https://nodejs.org/dist/index.json", "30", "=https");
+        assert_eq!(curl_args[0], "-q");
+        assert!(curl_args.contains(&"--compressed".to_owned()));
+    }
+
+    #[test]
+    fn create_staging_retries_on_collision_and_cleans_stale_version_dirs() {
+        let root = TempDirGuard(
+            env::temp_dir().join(format!("node-router-test-staging-{}", process::id())),
+        );
+        let versions = root.0.join("versions");
+        fs::create_dir_all(&versions).unwrap();
+
+        let s1 = create_staging(&versions, ".t-v22.22.2").unwrap();
+        let s2 = create_staging(&versions, ".t-v22.22.2").unwrap();
+        assert_ne!(s1, s2);
+        assert!(s1.is_dir() && s2.is_dir());
+
+        let legacy_tmp = versions.join(".tmp-v22.22.2-999-12345");
+        let other_ver = versions.join(".t-v20.19.0-999-0");
+        fs::create_dir(&legacy_tmp).unwrap();
+        fs::create_dir(&other_ver).unwrap();
+
+        assert_eq!(list_stale_staging_dirs(&root.0).len(), 4);
+        let cleaned = cleanup_stale_install_staging(&versions, &Version::new(22, 22, 2));
+        assert_eq!(cleaned, 3);
+        assert!(!s1.exists() && !s2.exists() && !legacy_tmp.exists());
+        assert!(other_ver.exists());
+        assert_eq!(list_stale_staging_dirs(&root.0), vec![other_ver]);
     }
 }

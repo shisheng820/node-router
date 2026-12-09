@@ -351,16 +351,19 @@ fn setup_shims(master_src: &Path, bin_dir: &Path, force: bool) -> io::Result<Set
 }
 
 fn find_cmd_node(cwd: Option<&Path>, path: &OsStr, pathext: &OsStr) -> Option<PathBuf> {
-    let extensions = if pathext.is_empty() {
-        ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into()
-    } else {
-        pathext.to_string_lossy()
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+    let raw_extensions = pathext.to_string_lossy();
+    let parse_names = |src: &str| -> Vec<String> {
+        src.split(';')
+            .map(str::trim)
+            .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\', ':']))
+            .map(|ext| format!("node{ext}"))
+            .collect()
     };
-    let names: Vec<_> = extensions
-        .split(';')
-        .filter(|ext| ext.starts_with('.') && !ext.contains(['/', '\\', ':']))
-        .map(|ext| format!("node{ext}"))
-        .collect();
+    let mut names = parse_names(&raw_extensions);
+    if names.is_empty() {
+        names = parse_names(DEFAULT_PATHEXT);
+    }
 
     cwd.map(Path::to_path_buf)
         .into_iter()
@@ -372,6 +375,21 @@ fn find_cmd_node(cwd: Option<&Path>, path: &OsStr, pathext: &OsStr) -> Option<Pa
                 .map(|name| dir.join(name))
                 .find(|path| path.is_file())
         })
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(
+                b.to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\'),
+            ),
+    }
 }
 
 fn run_doctor(root: &Path) -> io::Result<i32> {
@@ -393,8 +411,8 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         println!("[OK]   Data root   : {}", root.display());
     }
 
-    // 2. Installed versions
-    match resolve::list_installed(root) {
+    // 2. Installed versions (loaded once and reused below)
+    let installed_list = match resolve::list_installed(root) {
         Ok(installed) if installed.is_empty() => {
             println!(
                 "[FAIL] Installed   : none in {}",
@@ -402,6 +420,7 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
             );
             println!("       Hint        : run `node-router install lts/*`");
             failures += 1;
+            Some(installed)
         }
         Ok(installed) => {
             let list: Vec<String> = installed.iter().rev().map(|v| format!("v{v}")).collect();
@@ -410,16 +429,36 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
                 installed.len(),
                 list.join(", ")
             );
+            Some(installed)
         }
         Err(err) => {
             println!("[FAIL] Installed   : {err}");
             failures += 1;
+            None
         }
+    };
+
+    let stale_staging = install::list_stale_staging_dirs(root);
+    if !stale_staging.is_empty() {
+        println!(
+            "[WARN] Staging     : {} leftover temporary dir(s) under {}",
+            stale_staging.len(),
+            root.join("versions").display()
+        );
+        warnings += 1;
     }
+
+    let mut releases_cache = None;
+    let installed_slice = installed_list.as_deref().unwrap_or(&[]);
 
     // 3. Default version & resolvability
     match read_default_selection(root) {
-        Ok(Some(def)) => match resolve::resolve_installed_only(root, &def.spec) {
+        Ok(Some(def)) => match resolve::resolve_installed_with_cache(
+            root,
+            &def.spec,
+            installed_slice,
+            &mut releases_cache,
+        ) {
             Ok(Some(sdk)) => {
                 println!(
                     "[OK]   Default     : {} ({}) -> v{}",
@@ -459,7 +498,12 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
     // 4. Current directory resolution
     if let Ok(cwd) = env::current_dir() {
         match select_version(&cwd, root) {
-            Ok(sel) => match resolve::resolve_installed_only(root, &sel.spec) {
+            Ok(sel) => match resolve::resolve_installed_with_cache(
+                root,
+                &sel.spec,
+                installed_slice,
+                &mut releases_cache,
+            ) {
                 Ok(Some(sdk)) => {
                     println!(
                         "[OK]   Current dir : {} ({}) -> v{}",
@@ -488,8 +532,9 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
         }
     }
 
-    // 5. Cached LTS release index
-    match resolve::load_cached_releases(root) {
+    // 5. Cached LTS release index (reusing cache if already loaded above)
+    let cached_releases = releases_cache.unwrap_or_else(|| resolve::load_cached_releases(root));
+    match cached_releases {
         Ok(releases) => {
             println!("[OK]   LTS index   : {} releases cached", releases.len());
         }
@@ -523,7 +568,26 @@ fn run_doctor(root: &Path) -> io::Result<i32> {
                 .filter(|ext| ext.eq_ignore_ascii_case("exe"))
                 .and_then(|_| router_generation(&first).ok().flatten());
             if generation == Some(RouterGeneration::Current) {
-                println!("[OK]   PATH node   : {}", first.display());
+                let differs_from_running = exe_dir.as_deref().is_some_and(|dir| {
+                    first
+                        .parent()
+                        .is_some_and(|first_dir| !same_directory(first_dir, dir))
+                });
+                if differs_from_running {
+                    println!(
+                        "[WARN] PATH node   : {} (different directory than running node-router in {})",
+                        first.display(),
+                        exe_dir
+                            .as_deref()
+                            .map_or_else(String::new, |d| d.display().to_string())
+                    );
+                    println!(
+                        "       Hint        : ensure only one Node Router installation is ahead in PATH"
+                    );
+                    warnings += 1;
+                } else {
+                    println!("[OK]   PATH node   : {}", first.display());
+                }
             } else if generation == Some(RouterGeneration::Legacy) {
                 println!(
                     "[WARN] PATH node   : CMD resolves node to legacy Node Router at {}",
@@ -699,32 +763,39 @@ fn select_version(dir: &Path, root: &Path) -> io::Result<VersionSelection> {
     Err(io::Error::other(msg))
 }
 
+fn normalize_path_entry(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 fn prepend_path(sdk: &Path, existing: Option<&OsStr>) -> OsString {
-    let sdk_norm = sdk
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase();
+    let sdk_str = sdk.to_string_lossy();
+    let sdk_norm = normalize_path_entry(&sdk_str);
+    let sdk_entry = if sdk_str.contains(';') {
+        let mut quoted = OsString::from("\"");
+        quoted.push(sdk);
+        quoted.push("\"");
+        quoted
+    } else {
+        OsString::from(sdk)
+    };
     if let Some(existing) = existing
         && !existing.is_empty()
     {
-        let existing_str = existing.to_string_lossy();
-        let first = existing_str
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase();
-        if first == sdk_norm {
+        if let Some(first) = env::split_paths(existing).next()
+            && normalize_path_entry(&first.to_string_lossy()) == sdk_norm
+        {
             return existing.to_os_string();
         }
-        let mut path = OsString::from(sdk);
+        let mut path = sdk_entry;
         path.push(";");
         path.push(existing);
         return path;
     }
-    OsString::from(sdk)
+    sdk_entry
 }
 
 fn configured_corepack_dist() -> Option<PathBuf> {
@@ -889,8 +960,23 @@ fn run_cli_with_root(
                 }
             };
             let root = get_root()?;
-            let version = resolve::resolve_remote(&root, &spec)?;
-            install::install_version(&root, &version)?;
+            let version = if let Some(local) = resolve::exact_installed_version(&root, &spec) {
+                eprintln!(
+                    "node-router: Node.js v{local} is already installed at {}",
+                    install::sdk_dir(&root, &local).display()
+                );
+                local
+            } else {
+                let resolved = resolve::resolve_remote(&root, &spec)?;
+                let outcome = install::install_version_with_status(&root, &resolved)?;
+                if outcome.already_installed {
+                    eprintln!(
+                        "node-router: Node.js v{resolved} is already installed at {}",
+                        outcome.dir.display()
+                    );
+                }
+                resolved
+            };
             if env::var("NODE_ROUTE_DEFAULT")
                 .map(|v| v.trim().is_empty())
                 .unwrap_or(true)
@@ -961,22 +1047,33 @@ fn run_cli_with_root(
                 return Ok(0);
             }
             let cwd = env::current_dir().ok();
+            let mut releases_cache = None;
             let active = cwd
                 .as_deref()
                 .and_then(|d| select_version(d, &root).ok())
                 .and_then(|sel| {
-                    resolve::resolve_installed_only(&root, &sel.spec)
-                        .ok()
-                        .flatten()
+                    resolve::resolve_installed_with_cache(
+                        &root,
+                        &sel.spec,
+                        &installed,
+                        &mut releases_cache,
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .map(|r| r.version);
             let default_ver = read_default_selection(&root)
                 .ok()
                 .flatten()
                 .and_then(|sel| {
-                    resolve::resolve_installed_only(&root, &sel.spec)
-                        .ok()
-                        .flatten()
+                    resolve::resolve_installed_with_cache(
+                        &root,
+                        &sel.spec,
+                        &installed,
+                        &mut releases_cache,
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .map(|r| r.version);
 
@@ -1025,6 +1122,15 @@ fn run_cli_with_root(
                         println!("Default Node.js set to {spec}");
                         eprintln!("node-router: note: {err}");
                     }
+                }
+                if let Ok(env_default) = env::var("NODE_ROUTE_DEFAULT")
+                    && !env_default.trim().is_empty()
+                {
+                    eprintln!(
+                        "node-router: note: NODE_ROUTE_DEFAULT={:?} is set in this shell and overrides {}",
+                        env_default.trim(),
+                        root.join("default").display()
+                    );
                 }
             } else {
                 let root = get_root()?;
@@ -1245,12 +1351,27 @@ ENVIRONMENT:
     );
 }
 
+fn validate_nodeenv_target(arg: Option<OsString>) -> io::Result<PathBuf> {
+    let target = PathBuf::from(arg.unwrap_or_default());
+    if !target.is_absolute() {
+        return Err(io::Error::other(
+            "nodeenv requires an absolute executable path",
+        ));
+    }
+    Ok(target)
+}
+
 fn run_shim(root: &Path, entry: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<i32> {
     if !SHIM_NAMES.contains(&entry) {
         return Err(io::Error::other(format!(
             "unrecognized shim name {entry:?}; rename to node-router.exe for CLI commands or run `node-router setup`"
         )));
     }
+    let nodeenv_target = if entry == "nodeenv" {
+        Some(validate_nodeenv_target(args.next())?)
+    } else {
+        None
+    };
     let cwd = env::current_dir()?;
     let selection = select_version(&cwd, root)?;
     let resolved = resolve::resolve(root, &selection.spec, &selection.source)?;
@@ -1259,15 +1380,7 @@ fn run_shim(root: &Path, entry: &str, mut args: impl Iterator<Item = OsString>) 
 
     let mut is_corepack = false;
     let mut command = match entry {
-        "nodeenv" => {
-            let target = PathBuf::from(args.next().unwrap_or_default());
-            if !target.is_absolute() {
-                return Err(io::Error::other(
-                    "nodeenv requires an absolute executable path",
-                ));
-            }
-            Command::new(target)
-        }
+        "nodeenv" => Command::new(nodeenv_target.expect("validated above")),
         "npm" | "npx" => {
             let cli_js = sdk
                 .join("node_modules")
@@ -1359,10 +1472,25 @@ mod tests {
                 r"C:\Users\me\AppData\Local\NodeRouter\versions\v22.22.2;C:\Windows\System32"
             )
         );
-        // Already at head (case-insensitive & trailing slash insensitive)
+        // Already at head (case-insensitive, slash-insensitive & trailing slash insensitive)
         let existing =
-            OsStr::new(r"c:\users\me\appdata\local\noderouter\versions\v22.22.2\;C:\Windows");
+            OsStr::new(r"c:/users/me/appdata/local/noderouter/versions/v22.22.2/;C:\Windows");
         assert_eq!(prepend_path(sdk, Some(existing)), existing.to_os_string());
+        // SDK path containing semicolon is quoted to avoid breaking PATH splitting
+        let semi_sdk = Path::new(r"C:\Users\a;b\NodeRouter\versions\v22.22.2");
+        assert_eq!(
+            prepend_path(semi_sdk, Some(OsStr::new(r"C:\Windows"))),
+            OsString::from(r#""C:\Users\a;b\NodeRouter\versions\v22.22.2";C:\Windows"#)
+        );
+        assert_eq!(
+            prepend_path(
+                semi_sdk,
+                Some(OsStr::new(
+                    r#""C:\Users\a;b\NodeRouter\versions\v22.22.2";C:\Windows"#
+                ))
+            ),
+            OsString::from(r#""C:\Users\a;b\NodeRouter\versions\v22.22.2";C:\Windows"#)
+        );
         // Empty existing PATH
         assert_eq!(prepend_path(sdk, None), OsString::from(sdk));
         assert_eq!(prepend_path(sdk, Some(OsStr::new(""))), OsString::from(sdk));
@@ -1738,6 +1866,15 @@ mod tests {
             find_cmd_node(None, &paths, OsStr::new("")),
             Some(first.join("node.CMD"))
         );
+        // Trims whitespace around PATHEXT entries and falls back if only invalid entries exist
+        assert_eq!(
+            find_cmd_node(None, &paths, OsStr::new(" .EXE ; .CMD ")),
+            Some(first.join("node.CMD"))
+        );
+        assert_eq!(
+            find_cmd_node(None, &paths, OsStr::new("   ; invalid ")),
+            Some(first.join("node.CMD"))
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1805,6 +1942,57 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(write_default_file(&root, ">=22\n<23").is_err());
         assert!(!root.join("default").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nodeenv_validates_target_before_resolving_node_version() {
+        let empty_root =
+            env::temp_dir().join(format!("node-router-test-nodeenv-{}", process::id()));
+        let _ = fs::remove_dir_all(&empty_root);
+        let err = run_shim(&empty_root, "nodeenv", std::iter::empty()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("nodeenv requires an absolute executable path"),
+            "{err}"
+        );
+        let err2 = run_shim(
+            &empty_root,
+            "nodeenv",
+            [OsString::from("relative\\cmd.exe")].into_iter(),
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("nodeenv requires an absolute executable path"),
+            "{err2}"
+        );
+    }
+
+    #[test]
+    fn install_short_circuits_for_already_installed_exact_version_and_sets_default() {
+        let root = env::temp_dir().join(format!("node-router-test-install-hit-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sdk = install::sdk_dir(&root, &Version::new(22, 22, 2));
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(sdk.join("node.exe"), b"MZ").unwrap();
+
+        let code = run_cli_with_root(
+            [OsString::from("install"), OsString::from("22.22.2")].into_iter(),
+            || Ok(root.clone()),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        if env::var("NODE_ROUTE_DEFAULT")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(
+                fs::read_to_string(root.join("default")).unwrap(),
+                "22.22.2\n"
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }
