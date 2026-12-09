@@ -3,7 +3,8 @@ use std::{
     io::{self, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    process,
+    process, thread,
+    time::Duration,
 };
 
 type Bool = i32;
@@ -11,9 +12,38 @@ type Dword = u32;
 
 const CTRL_C_EVENT: Dword = 0;
 const CTRL_BREAK_EVENT: Dword = 1;
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_SHARE_READ_WRITE: u32 = 0x3;
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+/// Rename `from` to `to`, retrying briefly on transient Windows sharing/access
+/// violations (e.g. Windows Defender real-time scan or concurrent reader).
+pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    const DELAYS_MS: &[u64] = &[25, 50, 100, 150, 250, 400, 600];
+    let mut last_err = match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(err) if is_transient_rename_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+    for &delay in DELAYS_MS {
+        thread::sleep(Duration::from_millis(delay));
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_rename_error(&err) => last_err = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
 
 unsafe extern "system" {
     fn NeedCurrentDirectoryForExePathW(exe_name: *const u16) -> Bool;
@@ -87,7 +117,7 @@ pub fn write_config_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         drop(file);
         let result = written
             .and_then(|()| check_target())
-            .and_then(|()| fs::rename(&temp, path));
+            .and_then(|()| rename_with_retry(&temp, path));
         if result.is_err() {
             let _ = fs::remove_file(temp);
         }
@@ -112,5 +142,42 @@ unsafe extern "system" fn ignore_ctrl_c(ctrl_type: Dword) -> Bool {
 pub fn install_ctrl_handler() {
     unsafe {
         SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn rename_with_retry_recovers_from_transient_lock() {
+        let base = env::temp_dir().join(format!("node-router-test-rename-retry-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let src = base.join("src-dir");
+        let dst = base.join("dst-dir");
+        fs::create_dir(&src).unwrap();
+        let file = src.join("node.exe");
+        fs::write(&file, b"MZ").unwrap();
+
+        // Hold a non-delete-sharing handle briefly to simulate AV scan.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(lock);
+        });
+
+        rename_with_retry(&src, &dst).unwrap();
+        releaser.join().unwrap();
+        assert!(!src.exists());
+        assert!(dst.join("node.exe").is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

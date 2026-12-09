@@ -544,6 +544,9 @@ impl Range {
         if trimmed.is_empty() {
             return Err("empty Node version range".into());
         }
+        if trimmed.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err(format!("invalid version range {input:?}"));
+        }
         let mut sets = Vec::new();
         for branch in trimmed.split("||") {
             let branch = branch.trim();
@@ -708,6 +711,9 @@ mod tests {
             "22.x.1",
             "01.2.3",
             "22.22.2.2",
+            ">=22\n<23",
+            "22\r\n24",
+            "22\0",
         ] {
             assert!(Range::parse(bad).is_err(), "expected error for {bad:?}");
         }

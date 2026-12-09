@@ -422,7 +422,7 @@ pub fn install_version(root: &Path, version: &Version) -> io::Result<PathBuf> {
         )));
     }
 
-    fs::rename(&extracted_dir, &final_dir).map_err(|err| {
+    crate::win::rename_with_retry(&extracted_dir, &final_dir).map_err(|err| {
         io::Error::other(format!(
             "failed to move extracted Node.js v{version} into {}: {err}",
             final_dir.display()

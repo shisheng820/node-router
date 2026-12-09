@@ -67,6 +67,11 @@ pub fn parse_request(input: &str) -> io::Result<Request> {
     if trimmed.is_empty() {
         return Err(io::Error::other("empty Node version request"));
     }
+    if trimmed.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return Err(io::Error::other(format!(
+            "Node version request must not contain newlines or control characters: {input:?}"
+        )));
+    }
     if trimmed.eq_ignore_ascii_case("node") || trimmed.eq_ignore_ascii_case("latest") {
         return Ok(Request::Latest);
     }
@@ -229,7 +234,10 @@ pub fn list_installed(root: &Path) -> io::Result<Vec<Version>> {
         let Ok(version) = Version::parse(ver_str) else {
             continue;
         };
-        if install::sdk_dir(root, &version).join("node.exe").is_file() {
+        if name != format!("v{version}") {
+            continue;
+        }
+        if entry.path().join("node.exe").is_file() {
             versions.push(version);
         }
     }
@@ -282,6 +290,26 @@ pub fn load_cached_releases(root: &Path) -> io::Result<Vec<ReleaseEntry>> {
     Err(io::Error::other(msg))
 }
 
+fn write_cached_releases(root: &Path, data: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    let locks_dir = root.join("locks");
+    install::create_managed_directory(&locks_dir)?;
+    let _lock = win::open_lock(&locks_dir.join("releases.lock"))?;
+    win::write_config_atomic(&root.join("node-releases.json"), data)
+}
+
+pub fn latest_lts_release(releases: &[ReleaseEntry]) -> Option<&ReleaseEntry> {
+    releases
+        .iter()
+        .filter_map(|r| {
+            r.lts_name()?;
+            let ver = r.parsed_version()?;
+            Some((ver, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+}
+
 pub fn fetch_and_cache_releases(
     root: &Path,
     require_cache_write: bool,
@@ -294,7 +322,7 @@ pub fn fetch_and_cache_releases(
         .map_err(|err| io::Error::other(format!("invalid release index from {url}: {err}")))?;
 
     let target = root.join("node-releases.json");
-    if let Err(err) = win::write_config_atomic(&target, &data)
+    if let Err(err) = write_cached_releases(root, &data)
         && require_cache_write
     {
         return Err(io::Error::other(format!(
@@ -509,6 +537,27 @@ mod tests {
         // Multi-byte UTF-8 input must return Err instead of panicking on slice boundary
         assert!(parse_request("中文").is_err());
         assert!(parse_request("中文版本").is_err());
+        // Multiline / control characters must be rejected so `<root>\default` cannot be truncated
+        assert!(parse_request(">=22\n<23").is_err());
+        assert!(parse_request("22\r\n24").is_err());
+        assert!(parse_request("lts/jod\n20").is_err());
+    }
+
+    #[test]
+    fn latest_lts_picks_highest_semver_even_when_unsorted_by_version() {
+        // Real nodejs.org index.json is sorted by release date, so an older LTS line
+        // patched after a newer LTS line can appear earlier in the array.
+        let releases: Vec<ReleaseEntry> = serde_json::from_str(
+            r#"[
+                {"version":"v20.19.1","lts":"Iron","files":["win-x64-zip"]},
+                {"version":"v24.2.0","lts":false,"files":["win-x64-zip"]},
+                {"version":"v22.22.2","lts":"Jod","files":["win-x64-zip"]}
+            ]"#,
+        )
+        .unwrap();
+        let latest = latest_lts_release(&releases).unwrap();
+        assert_eq!(latest.version, "v22.22.2");
+        assert_eq!(latest.lts_name(), Some("Jod"));
     }
 
     #[test]
@@ -592,6 +641,11 @@ mod tests {
         // Temp staging dir
         fs::create_dir_all(versions.join(".tmp-v24.1.0-123")).unwrap();
         fs::write(versions.join(".tmp-v24.1.0-123").join("node.exe"), b"").unwrap();
+        // Non-canonical directory names that Version::parse would otherwise normalize to v22.22.2
+        for alias in ["vv22.22.2", "v 22.22.2", "v22.22.2+build.1"] {
+            fs::create_dir_all(versions.join(alias)).unwrap();
+            fs::write(versions.join(alias).join("node.exe"), b"").unwrap();
+        }
 
         let list = list_installed(&base).unwrap();
         assert_eq!(

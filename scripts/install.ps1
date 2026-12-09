@@ -13,7 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = 'latest',
-    [string]$BinDir = (Join-Path $env:LOCALAPPDATA 'NodeRouter\bin'),
+    [string]$BinDir = '',
     [string]$Repo = 'shisheng820/node-router',
     [switch]$NoPath,
     [switch]$Force
@@ -65,21 +65,32 @@ function Resolve-ReleaseTag {
 function Get-ExpectedSha256 {
     param([string]$ChecksumsText, [string]$FileName)
     $clean = $ChecksumsText.TrimStart([char]0xFEFF)
+    $matched = $null
     foreach ($line in ($clean -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed) { continue }
         $parts = $trimmed -split '\s+'
-        if ($parts.Count -ne 2) { continue }
+        if ($parts.Count -lt 2) { continue }
         $hash = $parts[0]
         $name = $parts[1].TrimStart('*')
         if ($name -eq $FileName) {
+            if ($parts.Count -ne 2) {
+                throw "Malformed line for $FileName in SHA256SUMS.txt"
+            }
             if ($hash -notmatch '^[0-9a-fA-F]{64}$') {
                 throw "Invalid SHA-256 hash format for $FileName in SHA256SUMS.txt"
             }
-            return $hash.ToLowerInvariant()
+            $lower = $hash.ToLowerInvariant()
+            if ($null -ne $matched -and $matched -ne $lower) {
+                throw "Conflicting duplicate SHA-256 entries for $FileName in SHA256SUMS.txt"
+            }
+            $matched = $lower
         }
     }
-    throw "$FileName not found in SHA256SUMS.txt"
+    if ($null -eq $matched) {
+        throw "$FileName not found in SHA256SUMS.txt"
+    }
+    return $matched
 }
 
 function Find-FirstNodeInPath {
@@ -106,6 +117,17 @@ function Find-FirstNodeInPath {
     return $null
 }
 
+function Normalize-PathForCompare {
+    param([string]$PathValue)
+    $expanded = [Environment]::ExpandEnvironmentVariables($PathValue.Trim().Trim('"'))
+    if ([string]::IsNullOrWhiteSpace($expanded)) { return '' }
+    try {
+        return [System.IO.Path]::GetFullPath($expanded).TrimEnd('\', '/')
+    } catch {
+        return $expanded.Replace('/', '\').TrimEnd('\')
+    }
+}
+
 function Test-PersistedPathPrecedence {
     param([string]$BinDir)
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -118,8 +140,8 @@ function Test-PersistedPathPrecedence {
 
     $first = Find-FirstNodeInPath -PathValue $persistedPath -PathExtValue $persistedPathExt
     if (-not $first) { return }
-    $expectedDir = $BinDir.TrimEnd('\', '/')
-    $actualDir = ([System.IO.Path]::GetDirectoryName($first)).TrimEnd('\', '/')
+    $expectedDir = Normalize-PathForCompare -PathValue $BinDir
+    $actualDir = Normalize-PathForCompare -PathValue ([System.IO.Path]::GetDirectoryName($first))
     if ($actualDir -ine $expectedDir) {
         Write-Warning "In new terminals, '$first' will take precedence over '$BinDir\node.exe' (Windows merges Machine PATH before User PATH)."
         Write-Warning "Remove or reorder the conflicting system Node.js entry in Machine PATH, then verify with 'node-router doctor' in a new terminal."
@@ -132,13 +154,13 @@ function Merge-RawPathEntries {
         [string]$Directory
     )
     $normDir = $Directory.TrimEnd('\', '/')
-    $expandedTarget = [Environment]::ExpandEnvironmentVariables($normDir).TrimEnd('\', '/')
+    $expandedTarget = Normalize-PathForCompare -PathValue $normDir
     $entries = @()
     if ($RawPath) {
         $entries = @($RawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $filtered = @($entries | Where-Object {
-        $expandedEntry = [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/')
+        $expandedEntry = Normalize-PathForCompare -PathValue $_
         $expandedEntry -ine $expandedTarget
     })
     return ((@($normDir) + $filtered) -join ';')
@@ -184,6 +206,9 @@ function Add-ToUserPath {
             $valueKind = $envKey.GetValueKind('Path')
         }
         $updated = Merge-RawPathEntries -RawPath ([string]$rawUserPath) -Directory $norm
+        if ($updated -match '%[^%]+%') {
+            $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
         if ([string]$rawUserPath -ne $updated) {
             $envKey.SetValue('Path', $updated, $valueKind)
             Send-EnvironmentChangeBroadcast
@@ -197,8 +222,24 @@ function Add-ToUserPath {
     $env:Path = Merge-RawPathEntries -RawPath $env:Path -Directory $norm
 }
 
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Invalid repository format: $Repo (expected owner/repo)"
+}
+
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        throw 'Cannot determine default BinDir: LOCALAPPDATA is not set; pass -BinDir <absolute-path>'
+    }
+    $BinDir = Join-Path $env:LOCALAPPDATA 'NodeRouter\bin'
+}
+
 if (-not [System.IO.Path]::IsPathRooted($BinDir) -or ($BinDir -notmatch '^[A-Za-z]:[\\/]' -and $BinDir -notmatch '^\\\\')) {
     throw "BinDir must be a fully qualified absolute path: $BinDir"
+}
+
+if ($BinDir -notmatch '%[^%]+%') {
+    $fullBin = [System.IO.Path]::GetFullPath($BinDir)
+    $BinDir = if ($fullBin -match '^[A-Za-z]:\\$') { $fullBin } else { $fullBin.TrimEnd('\', '/') }
 }
 
 $arch = Get-NodeRouterArch
