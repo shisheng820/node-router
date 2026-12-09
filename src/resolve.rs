@@ -681,8 +681,7 @@ fn direct_sdk(root: &Path, version: &Version) -> io::Result<Option<ResolvedSdk>>
     if !install::is_valid_sdk_dir(&dir) {
         return Ok(None);
     }
-    let actual = fs::canonicalize(&dir)?;
-    if actual.file_name() != dir.file_name() {
+    if !install::has_canonical_leaf_name(&dir)? {
         return Ok(None);
     }
     Ok(Some(ResolvedSdk {
@@ -809,8 +808,11 @@ pub fn resolve(root: &Path, input: &str, source_label: &str) -> io::Result<Resol
     if !auto {
         let trimmed = input.trim();
         let mut msg = if let Some((dir, reason)) = exact_incomplete_sdk_dir(root, trimmed) {
+            let ver = parse_exact_version_spec(trimmed)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| trimmed.to_owned());
             format!(
-                "Node.js {trimmed:?} (from {source_label}) has an incomplete SDK at {} ({reason}); remove it and run `node-router install {trimmed}`",
+                "Node.js {trimmed:?} (from {source_label}) has an incomplete SDK at {} ({reason}); run `node-router repair {ver}` to preserve it and install a clean copy",
                 dir.display()
             )
         } else {

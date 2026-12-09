@@ -717,6 +717,10 @@ fn resolve_root() -> io::Result<PathBuf> {
                     "NODE_ROUTE_ROOT must be an absolute path (got {trimmed:?})"
                 )));
             }
+            // Strip trailing path separators (while preserving drive/UNC roots)
+            // so Windows `symlink_metadata` inspects the junction itself rather
+            // than resolving through a trailing backslash.
+            let path: PathBuf = path.components().collect();
             // The operator may deliberately relocate this root with a junction.
             // Resolve only the selected root, never a managed path below it.
             // This also keeps all locks and mutations on one target per command.
@@ -977,7 +981,10 @@ fn set_install_default(
     let _state = lock_default_file(root)?;
     // Another manager may have retired the SDK between publication and default
     // initialization. Never publish a stale install-derived default in that case.
-    if !install::is_valid_sdk_dir(&install::sdk_dir(root, version)) {
+    let sdk_dir = install::sdk_dir(root, version);
+    if !install::is_valid_sdk_dir(&sdk_dir)
+        || !install::has_canonical_leaf_name(&sdk_dir).unwrap_or(false)
+    {
         return Err(io::Error::other(format!(
             "Node.js v{version} is no longer installed; default unchanged"
         )));
@@ -1691,10 +1698,12 @@ fn run_cli_with_root(
                     if let Some((dir, reason)) =
                         resolve::exact_incomplete_sdk_dir(&root, &selection.spec)
                     {
+                        let ver = resolve::parse_exact_version_spec(&selection.spec)
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| selection.spec.trim().to_owned());
                         eprintln!(
-                            "node-router: hint: incomplete SDK at {} ({reason}); remove it and run `node-router install {}`",
-                            dir.display(),
-                            selection.spec.trim()
+                            "node-router: hint: incomplete SDK at {} ({reason}); run `node-router repair {ver}` to preserve it and install a clean copy",
+                            dir.display()
                         );
                     } else {
                         eprintln!(

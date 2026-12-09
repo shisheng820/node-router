@@ -14,16 +14,21 @@ use std::{
 fn lock_existing(root: &Path, version: &Version) -> io::Result<fs::File> {
     validate_managed_directory(root)?;
     validate_managed_directory(&root.join("versions"))?;
+    let dir = sdk_dir(root, version);
+    let check_dir = || {
+        validate_managed_directory(&dir).map_err(|err| {
+            io::Error::other(format!(
+                "expected an existing regular SDK directory at {}: {err}",
+                dir.display()
+            ))
+        })
+    };
+    // Avoid creating locks/ or a version lock file when the target SDK does not exist.
+    check_dir()?;
     let locks = root.join("locks");
     create_managed_directory(&locks)?;
     let lock = win::open_lock(&locks.join(format!("v{version}.lock")))?;
-    let dir = sdk_dir(root, version);
-    validate_managed_directory(&dir).map_err(|err| {
-        io::Error::other(format!(
-            "expected an existing regular SDK directory at {}: {err}",
-            dir.display()
-        ))
-    })?;
+    check_dir()?;
     Ok(lock)
 }
 
@@ -323,6 +328,18 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains(&backup.display().to_string()));
         assert_eq!(fs::read(backup.join(global)).unwrap(), b"user package");
+    }
+
+    #[test]
+    fn lock_existing_does_not_create_locks_for_missing_sdk() {
+        let tmp = temp("missing-lock");
+        fs::create_dir(tmp.0.join("versions")).unwrap();
+        let err = lock_existing(&tmp.0, &Version::new(99, 0, 0)).unwrap_err();
+        assert!(
+            err.to_string().contains("expected an existing regular SDK"),
+            "{err}"
+        );
+        assert!(!tmp.0.join("locks").exists());
     }
 
     fn fs_rename(a: &Path, b: &Path) -> io::Result<()> {

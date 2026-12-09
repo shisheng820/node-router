@@ -405,6 +405,10 @@ pub fn is_valid_sdk_dir(dir: &Path) -> bool {
     validate_sdk_dir(dir).is_ok()
 }
 
+pub(crate) fn has_canonical_leaf_name(dir: &Path) -> io::Result<bool> {
+    Ok(fs::canonicalize(dir)?.file_name() == dir.file_name())
+}
+
 pub fn write_install_receipt(dir: &Path, receipt: &InstallReceipt) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(receipt)
         .map_err(|err| io::Error::other(format!("failed to serialize install receipt: {err}")))?;
@@ -604,10 +608,16 @@ pub fn install_version_with_status(root: &Path, version: &Version) -> io::Result
 
     let final_dir = sdk_dir(root, version);
     if is_valid_sdk_dir(&final_dir) {
-        return Ok(InstallResult {
-            dir: final_dir,
-            already_installed: true,
-        });
+        if has_canonical_leaf_name(&final_dir)? {
+            return Ok(InstallResult {
+                dir: final_dir,
+                already_installed: true,
+            });
+        }
+        return Err(io::Error::other(format!(
+            "refusing to use non-canonical SDK directory for v{version} at {}; use `node-router repair {version}` to preserve it and install a clean copy",
+            final_dir.display()
+        )));
     }
     match fs::symlink_metadata(&final_dir) {
         Ok(_) => {
@@ -1053,6 +1063,17 @@ mod tests {
         std::os::windows::fs::symlink_dir(&foreign, stage.join("sdk")).unwrap();
         assert_eq!(garbage_collect(&root.0, false).unwrap(), 0);
         assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn install_rejects_non_canonical_case_sdk_directory() {
+        let root = TempDirGuard(env::temp_dir().join(format!("nr-non-canon-{}", process::id())));
+        let version = Version::new(22, 23, 5);
+        write_fake_sdk(&root.0.join("versions/V22.23.5"));
+        let err = install_version_with_status(&root.0, &version).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("non-canonical"), "{msg}");
+        assert!(msg.contains("node-router repair 22.23.5"), "{msg}");
     }
 
     #[test]

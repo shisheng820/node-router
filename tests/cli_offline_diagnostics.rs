@@ -346,8 +346,39 @@ fn explicitly_selected_junction_and_real_root_share_management_state() {
     assert!(real.join("versions/v22.1.0/node.exe").is_file());
     assert!(!real.join("versions/v20.1.0").exists());
     assert!(real.join("locks/default.lock").is_file());
+    // Trailing backslash on a junction root must resolve to the same canonical target.
+    let alias_with_slash = format!("{}\\", f.dir.join("alias").display());
+    f.root = PathBuf::from(&alias_with_slash);
+    let via_slash = f.run(&["current"]);
+    assert!(via_slash.ok, "{}", via_slash.stderr);
+    let root_line = via_slash
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("Root    : "))
+        .unwrap_or("");
+    assert!(
+        !root_line.contains("alias"),
+        "expected canonical target, got: {root_line}"
+    );
+    f.root = f.dir.join("alias");
     fs::remove_dir(&f.root).unwrap(); // remove the link itself
     f.root = real;
     let current = f.run(&["current"]);
     assert!(current.ok && current.stdout.contains("Version : v22.1.0"));
+}
+
+#[test]
+fn incomplete_sdk_current_hints_repair() {
+    let f = Fixture::new();
+    let sdk = f.root.join("versions/v22.23.5");
+    fs::create_dir_all(&sdk).unwrap();
+    fs::write(sdk.join("node.exe"), b"MZ").unwrap();
+    fs::write(f.project.join(".node-version"), b"22.23.5").unwrap();
+    let res = f.run(&["current"]);
+    assert!(!res.ok);
+    assert!(
+        res.stderr.contains("node-router repair 22.23.5"),
+        "{}",
+        res.stderr
+    );
 }
